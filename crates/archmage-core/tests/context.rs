@@ -102,6 +102,27 @@ fn coder_inputs(artifact: &str) -> HashMap<String, ContextRef> {
 }
 
 #[test]
+fn continuation_is_rendered_separately_from_current_run_inputs() {
+    let (_dir, store, files, _, _, artifact) = committed_artifact();
+    let mut inputs = coder_inputs(&artifact);
+    inputs.insert(
+        "continuation".into(),
+        ContextRef::WorkflowInput {
+            value: json!({"goal":"deliver CSV export","runId":"first"}),
+        },
+    );
+
+    let context = resolve_context(CapabilityKind::Coder, "v1", inputs, &files, &store).unwrap();
+
+    assert_eq!(context.manifest["continuation"]["runId"], "first");
+    assert!(context.manifest["bindings"].get("continuation").is_none());
+    assert_eq!(
+        context.manifest["bindings"]["design"]["artifact_id"],
+        artifact
+    );
+}
+
+#[test]
 fn selected_team_resolves_coder_without_designer_and_reviewer_without_tester() {
     let (_dir, store, files, _, _, artifact) = committed_artifact();
     let coder = resolve_context_for_team(

@@ -5,7 +5,7 @@ const text = (path: string) => readFileSync(new URL(path, import.meta.url), "utf
 
 describe("Archmage icon assets", () => {
   it("uses the wizard portrait in the sidebar and browser favicon", () => {
-    expect(text("./App.tsx")).toContain('src="/archmage-icon.png"');
+    expect(text("./ChatHome.tsx")).toContain('src="/archmage-icon.png"');
     expect(text("../index.html")).toContain('href="/archmage-icon.png"');
     expect(text("../public/archmage-icon.png").length).toBeGreaterThan(0);
   });

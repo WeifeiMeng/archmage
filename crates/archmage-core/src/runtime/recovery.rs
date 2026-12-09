@@ -24,6 +24,9 @@ impl Runtime {
     pub fn reconcile_interrupted(&self) -> Result<()> {
         let mut store = self.store()?;
         for run_id in store.running_run_ids()? {
+            if store.chat_for_run(&run_id)?.is_some() {
+                continue;
+            }
             let Ok(_owner) = super::control::RunOwnerLock::acquire(
                 &self.config.data_root.join("locks"),
                 &run_id,

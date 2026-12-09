@@ -1,15 +1,18 @@
 use super::{
     Runtime,
     dispatch::{
-        capability, error_code, managed_branch_instructions, persistent_provider_config,
-        private_dir, provider_execution,
+        capability, error_code, persistent_provider_config, private_dir, provider_execution,
+        workspace_instructions,
     },
 };
 use crate::{
     artifact::ArtifactStore,
-    capability::CapabilityKind,
-    context::{ContextRef, resolve_context_for_flow},
-    contract::{ContractContext, flow_output_schema, validate_flow_output},
+    capability::{CapabilityKind, WorkspaceAccess},
+    context::{ContextRef, ContextRole, resolve_delivery_context},
+    contract::{
+        CUSTOM_OUTPUT_SCHEMA, ContractContext, flow_output_schema, validate_custom_output,
+        validate_flow_output, validate_output,
+    },
     error::{Error, Result},
     provider::{
         codex::Sandbox,
@@ -17,10 +20,10 @@ use crate::{
         pool::SidecarKey,
     },
     store::{AttemptOutcome, FlowDelivery, Store},
-    workspace::{inspect_repository, publish_changeset, snapshot},
+    workspace::ExecutionWorkspace,
 };
 use serde_json::json;
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, fs};
 
 impl Runtime {
     pub(super) async fn run_flow_to_terminal(
@@ -35,6 +38,8 @@ impl Runtime {
             .enqueue_flow_entry(run_id, generation, entry)?;
 
         loop {
+            let run = self.snapshot(run_id)?;
+            self.report_chat_progress(&run, generation).await;
             let run = self.snapshot(run_id)?;
             if matches!(run.state.as_str(), "completed" | "blocked") {
                 return Ok(run);
@@ -78,7 +83,7 @@ impl Runtime {
         }
     }
 
-    async fn dispatch_flow_delivery(
+    pub(super) async fn dispatch_flow_delivery(
         &self,
         run: &super::RunSnapshot,
         delivery: &FlowDelivery,
@@ -130,14 +135,24 @@ impl Runtime {
         generation: i64,
         store: &mut Store,
     ) -> Result<()> {
-        let kind = capability(&delivery.target)?;
+        let key = delivery.target.as_str();
         let graph = &run.team.as_ref().ok_or(Error::Conflict)?.graph;
-        let binding = run.agent_bindings.get(kind.key()).ok_or(Error::Conflict)?;
-        let workspace = store.workspace_for_run(&run.id)?;
-        let repository = inspect_repository(Path::new(&workspace.path))?;
+        let routed = graph.mode == crate::team::TeamMode::Routed;
+        let configuration = run.capability_configurations.get(key);
+        let role = match capability(key) {
+            Ok(kind) => ContextRole::Builtin(kind),
+            Err(error) if routed => ContextRole::Custom(
+                configuration
+                    .filter(|item| item.workspace_access.is_some())
+                    .ok_or(error)?,
+            ),
+            Err(error) => return Err(error),
+        };
+        let binding = run.agent_bindings.get(key).ok_or(Error::Conflict)?;
+        let workspace_record = store.workspace_for_run(&run.id)?;
+        let workspace = ExecutionWorkspace::open(&workspace_record)?;
         let artifacts = ArtifactStore::open(&self.config.data_root.join("artifacts"))?;
-        let repo_view = serde_json::to_value(snapshot(&repository)?)
-            .map_err(|error| Error::Preflight(error.to_string()))?;
+        let repo_view = workspace.snapshot()?;
         let mut inputs = HashMap::from([
             (
                 "goal".into(),
@@ -150,6 +165,9 @@ impl Runtime {
                 ContextRef::WorkspaceSnapshot { value: repo_view },
             ),
         ]);
+        if let Some(value) = self.chat_continuation(&run.id, store, &artifacts)? {
+            inputs.insert("continuation".into(), ContextRef::WorkflowInput { value });
+        }
         if let Some(artifact_id) = &delivery.payload_artifact_id {
             inputs.insert(
                 "incoming".into(),
@@ -157,6 +175,23 @@ impl Runtime {
                     artifact_id: artifact_id.clone(),
                 },
             );
+        }
+        if routed
+            && let Some(references) = delivery
+                .routing
+                .as_ref()
+                .and_then(|decision| decision["artifact_ids"].as_array())
+        {
+            for (index, reference) in references.iter().enumerate().skip(1) {
+                if let Some(artifact_id) = reference.as_str() {
+                    inputs.insert(
+                        format!("handoff_{}", index + 1),
+                        ContextRef::CommittedNodeOutput {
+                            artifact_id: artifact_id.to_owned(),
+                        },
+                    );
+                }
+            }
         }
         if let Some(changeset_id) = store.flow_source_changeset(&delivery.id)? {
             inputs.insert(
@@ -166,7 +201,7 @@ impl Runtime {
                 },
             );
         }
-        let previous = store.optional_node_result(&run.id, kind.key())?;
+        let previous = store.optional_node_result(&run.id, key)?;
         if let Some(previous) = &previous {
             inputs.insert(
                 "previous_result".into(),
@@ -175,30 +210,39 @@ impl Runtime {
                 },
             );
         }
-        let configuration = run.capability_configurations.get(kind.key());
-        let branch = store.workspace_for_run(&run.id)?.branch;
         let neighbors = graph
             .edges
             .iter()
-            .filter(|edge| edge.from == kind.key())
+            .filter(|edge| edge.from == key)
             .map(|edge| edge.to.as_str())
             .collect::<Vec<_>>();
-        let role = format!(
-            "{}\n{}\nThis is a message-flow Team. Incoming delivery sequence: {}. Outgoing recipients: {}. Terminal capability: {}. Return the role deliverable and routing envelope together. Choose continue with at least one outgoing recipient, complete only if you are the terminal capability, or blocked with no recipients when work cannot proceed. Do not invent handoffs or tests that are not in the supplied context.",
-            configuration
-                .map(|item| item.extra_instructions.as_str())
-                .unwrap_or(""),
-            managed_branch_instructions(&branch),
-            delivery.sequence,
-            neighbors.join(", "),
-            graph.terminal.as_deref().unwrap_or("")
-        );
-        let context = resolve_context_for_flow(
-            kind,
+        let instructions = if routed {
+            format!(
+                "{}\n{}\nAnother component decides the next Capability. Return only the role deliverable. Report any blockers and which work was actually performed.",
+                configuration
+                    .map(|item| item.extra_instructions.as_str())
+                    .unwrap_or(""),
+                workspace_instructions(&workspace, &workspace_record.branch)
+            )
+        } else {
+            format!(
+                "{}\n{}\nThis is a message-flow Team. Incoming delivery sequence: {}. Outgoing recipients: {}. Terminal capability: {}. Return the role deliverable and routing envelope together. Choose continue with at least one outgoing recipient, complete only if you are the terminal capability, or blocked with no recipients when work cannot proceed. Do not invent handoffs or tests that are not in the supplied context.",
+                configuration
+                    .map(|item| item.extra_instructions.as_str())
+                    .unwrap_or(""),
+                workspace_instructions(&workspace, &workspace_record.branch),
+                delivery.sequence,
+                neighbors.join(", "),
+                graph.terminal.as_deref().unwrap_or("")
+            )
+        };
+        let context = resolve_delivery_context(
+            role,
+            routed,
             configuration
                 .map(|item| item.prompt_version.as_str())
                 .unwrap_or(crate::capability::BUILTIN_PROMPT_VERSION),
-            &role,
+            &instructions,
             configuration
                 .map(|item| item.skills.as_slice())
                 .unwrap_or(&[]),
@@ -216,33 +260,46 @@ impl Runtime {
         let attempt_dir = self.config.data_root.join("attempts").join(attempt_id);
         private_dir(&attempt_dir)?;
         let schema_path = attempt_dir.join("schema.json");
-        fs::write(&schema_path, flow_output_schema(kind)?)?;
-        let sandbox = match kind {
-            CapabilityKind::Designer | CapabilityKind::Reviewer => Sandbox::ReadOnly,
-            CapabilityKind::Coder | CapabilityKind::Tester => Sandbox::WorkspaceWrite,
+        let schema = match role {
+            ContextRole::Builtin(kind) if routed => kind.schema().to_owned(),
+            ContextRole::Builtin(kind) => flow_output_schema(kind)?,
+            ContextRole::Custom(_) => CUSTOM_OUTPUT_SCHEMA.to_owned(),
         };
+        fs::write(&schema_path, &schema)?;
+        let sandbox = match role {
+            ContextRole::Builtin(CapabilityKind::Coder | CapabilityKind::Tester) => {
+                Sandbox::WorkspaceWrite
+            }
+            ContextRole::Custom(config)
+                if config.workspace_access == Some(WorkspaceAccess::WorkspaceWrite) =>
+            {
+                Sandbox::WorkspaceWrite
+            }
+            _ => Sandbox::ReadOnly,
+        };
+        let folder_baseline = workspace.folder_baseline(sandbox == Sandbox::WorkspaceWrite)?;
         let diagnostics_dir = attempt_dir.join("diagnostics");
         let outcome = if matches!(
             binding.provider_kind,
             crate::agent::ProviderKind::DeepseekHarness | crate::agent::ProviderKind::Qoder
         ) {
-            let schema: serde_json::Value = serde_json::from_str(&flow_output_schema(kind)?)
+            let schema: serde_json::Value = serde_json::from_str(&schema)
                 .map_err(|error| Error::Preflight(error.to_string()))?;
             let session = persistent_provider_config(
                 binding,
-                repository.root.clone(),
+                workspace.root().to_path_buf(),
                 diagnostics_dir,
                 sandbox,
                 self.config
                     .data_root
                     .join("provider-sessions")
                     .join(&run.id)
-                    .join(kind.key()),
+                    .join(key),
                 &self.config,
             )?;
             self.provider_pool
                 .invoke_main(
-                    SidecarKey::new(&run.id, kind.key()),
+                    SidecarKey::new(&run.id, key),
                     session,
                     attempt_id,
                     &context.rendered,
@@ -263,37 +320,59 @@ impl Runtime {
         } else {
             let invocation = provider_execution(
                 binding,
-                repository.root.clone(),
+                workspace.root().to_path_buf(),
                 schema_path,
                 attempt_dir.join("result.json"),
                 diagnostics_dir,
                 sandbox,
                 &self.config,
             );
-            executor::invoke(&invocation, &context.rendered, |event| match event {
-                ProviderLifecycle::Spawned(identity) => store.attach_attempt_process(
-                    attempt_id,
-                    attempt_revision,
-                    generation,
-                    &identity,
-                ),
-                ProviderLifecycle::Progress(progress) => {
-                    store.record_agent_progress(attempt_id, generation, &progress)
-                }
-            })
+            executor::invoke_in_workspace(
+                &invocation,
+                &context.rendered,
+                workspace.is_folder(),
+                |event| match event {
+                    ProviderLifecycle::Spawned(identity) => store.attach_attempt_process(
+                        attempt_id,
+                        attempt_revision,
+                        generation,
+                        &identity,
+                    ),
+                    ProviderLifecycle::Progress(progress) => {
+                        store.record_agent_progress(attempt_id, generation, &progress)
+                    }
+                },
+            )
             .await?
         };
+        if workspace_record.directory_identity.is_some() {
+            ExecutionWorkspace::open(&workspace_record)?;
+        }
         let bytes = serde_json::to_vec(&outcome.result)
             .map_err(|error| Error::Preflight(error.to_string()))?;
-        let contract = flow_contract_context(kind, delivery, store)?;
-        let (deliverable, routing) = validate_flow_output(kind, &bytes, &contract, graph)?;
-        let result_artifact = artifacts.publish(store, attempt_id, &bytes, "application/json")?;
-        let changeset = if kind == CapabilityKind::Coder {
-            Some(publish_changeset(&artifacts, store, attempt_id, &repository)?.manifest_artifact)
-        } else {
-            None
+        let (deliverable, routing) = match role {
+            ContextRole::Builtin(kind) => {
+                let contract = flow_contract_context(kind, delivery, store, routed)?;
+                if routed {
+                    (validate_output(kind, &bytes, &contract)?, None)
+                } else {
+                    let (deliverable, routing) =
+                        validate_flow_output(kind, &bytes, &contract, graph)?;
+                    (deliverable, Some(routing))
+                }
+            }
+            ContextRole::Custom(_) => (validate_custom_output(&bytes)?, None),
         };
-        store.finish_flow_delivery(
+        let result_artifact = artifacts.publish(store, attempt_id, &bytes, "application/json")?;
+        let changeset = workspace.publish_attempt_changeset(
+            &artifacts,
+            store,
+            attempt_id,
+            matches!(role, ContextRole::Builtin(CapabilityKind::Coder))
+                || (matches!(role, ContextRole::Custom(_)) && sandbox == Sandbox::WorkspaceWrite),
+            folder_baseline,
+        )?;
+        store.persist_flow_delivery(
             &delivery.id,
             generation,
             attempt_id,
@@ -301,9 +380,13 @@ impl Runtime {
             changeset.as_deref(),
             &deliverable,
             &outcome.conversation_id,
-            &routing.next,
-            routing.decision == "complete",
-            routing.decision == "blocked",
+            routing.as_ref().map(|route| {
+                (
+                    route.next.as_slice(),
+                    route.decision == "complete",
+                    route.decision == "blocked",
+                )
+            }),
         )
     }
 }
@@ -320,9 +403,27 @@ fn flow_contract_context(
     kind: CapabilityKind,
     delivery: &FlowDelivery,
     store: &Store,
+    routed: bool,
 ) -> Result<ContractContext> {
     if kind != CapabilityKind::Reviewer {
         return Ok(ContractContext::default());
+    }
+    if routed {
+        let selected = delivery
+            .routing
+            .as_ref()
+            .and_then(|value| value["artifact_ids"].as_array());
+        let tester_accepted = store
+            .routing_artifacts(&delivery.run_id)?
+            .iter()
+            .filter(|record| record.capability == "tester")
+            .find(|record| {
+                selected.is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(&record.id)))
+            })
+            .is_none_or(|record| {
+                !matches!(record.output["status"].as_str(), Some("failed" | "blocked"))
+            });
+        return Ok(ContractContext { tester_accepted });
     }
     let tester_accepted = if let Some(source) = &delivery.source_attempt_id {
         let attempt = store.attempt(source)?;
@@ -360,5 +461,23 @@ mod tests {
         assert!(step_limit_reached(&deliveries, 24));
         deliveries[23].state = "queued".into();
         assert!(!step_limit_reached(&deliveries, 24));
+    }
+}
+
+#[cfg(test)]
+mod routed_tests {
+    use crate::runtime::routing::summarize_delivery;
+    use serde_json::json;
+
+    #[test]
+    fn routing_summary_omits_raw_output_and_preserves_test_result() {
+        let result = json!({
+            "status": "failed",
+            "summary_markdown": "Two assertions failed",
+            "private_log": "unused"
+        });
+        let (status, summary) = summarize_delivery(&result);
+        assert_eq!(status, "failed");
+        assert_eq!(summary, "Two assertions failed");
     }
 }

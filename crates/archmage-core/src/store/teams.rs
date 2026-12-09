@@ -1,7 +1,7 @@
 use super::Store;
 use crate::{
     error::{Error, Result},
-    team::{Team, TeamGraph},
+    team::{Team, TeamGraph, TeamMode},
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -64,7 +64,7 @@ impl Store {
 
     pub fn create_team(&mut self, name: &str, graph: &TeamGraph) -> Result<Team> {
         let name = validated_name(name)?;
-        graph.validate()?;
+        self.validate_team_configuration(graph)?;
         let id = uuid::Uuid::new_v4().to_string();
         self.db.execute(
             "INSERT INTO teams(id,name,graph_json) VALUES(?1,?2,?3)",
@@ -86,7 +86,7 @@ impl Store {
         graph: &TeamGraph,
     ) -> Result<Team> {
         let name = validated_name(name)?;
-        graph.validate()?;
+        self.validate_team_configuration(graph)?;
         let changed = self.db.execute(
             "UPDATE teams SET name=?3,graph_json=?4,revision=revision+1,
                     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -103,5 +103,28 @@ impl Store {
             return Err(Error::Preflight("team changed; refresh and retry".into()));
         }
         self.team(id)
+    }
+
+    fn validate_team_configuration(&self, graph: &TeamGraph) -> Result<()> {
+        graph.validate()?;
+        if graph.mode == TeamMode::Routed {
+            let mut exists = self.db.prepare(
+                "SELECT EXISTS(
+                    SELECT 1 FROM capability_configurations c
+                    JOIN capability_bindings b ON b.capability=c.key WHERE c.key=?1
+                    UNION ALL
+                    SELECT 1 FROM custom_capabilities WHERE key=?1
+                )",
+            )?;
+            for node in &graph.nodes {
+                if !exists.query_row([&node.capability], |row| row.get::<_, bool>(0))? {
+                    return Err(Error::Preflight(format!(
+                        "unknown capability: {}",
+                        node.capability
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }

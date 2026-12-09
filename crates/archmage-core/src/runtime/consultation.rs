@@ -3,6 +3,7 @@ use super::{
     dispatch::{persistent_provider_config, provider_execution},
 };
 use crate::{
+    artifact::ArtifactStore,
     capability::{CapabilityConfiguration, CapabilityKind, GUIDANCE_NOTE},
     contract::{CONSULTATION_SCHEMA, validate_consultation},
     error::{Error, Result},
@@ -10,6 +11,7 @@ use crate::{
         codex::Sandbox,
         executor::{self, ProviderLifecycle},
     },
+    workspace::ExecutionWorkspace,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -35,6 +37,26 @@ pub fn render_consultation_prompt(
     source_output: &Value,
     target_configuration: Option<&CapabilityConfiguration>,
 ) -> Result<Vec<u8>> {
+    consultation_prompt(
+        target,
+        source,
+        source_attempt_id,
+        goal,
+        source_output,
+        target_configuration,
+        None,
+    )
+}
+
+fn consultation_prompt(
+    target: &str,
+    source: &str,
+    source_attempt_id: &str,
+    goal: &str,
+    source_output: &Value,
+    target_configuration: Option<&CapabilityConfiguration>,
+    continuation: Option<Value>,
+) -> Result<Vec<u8>> {
     let stage = match kind(source)? {
         CapabilityKind::Designer => {
             "This is a design-stage deliverable. Judge whether the design is feasible, clear, and testable. Implementation, ChangeSet, test execution, and final review do not exist yet; their absence is NEVER a reason to reject this design."
@@ -48,7 +70,7 @@ pub fn render_consultation_prompt(
         CapabilityKind::Reviewer => "Judge only the current Reviewer deliverable.",
     };
     let persona = kind(target)?.prompt();
-    serde_json::to_vec(&json!({
+    let mut prompt = json!({
         "mode":"read_only_consultation",
         "persona_for_perspective_only":persona,
         "extra_instructions":target_configuration.map(|item| item.extra_instructions.as_str()).unwrap_or(""),
@@ -62,7 +84,11 @@ pub fn render_consultation_prompt(
         "source_attempt_id":source_attempt_id,
         "goal":goal,
         "source_output":source_output,
-    })).map_err(|error| Error::Preflight(error.to_string()))
+    });
+    if let Some(continuation) = continuation {
+        prompt["continuation"] = continuation;
+    }
+    serde_json::to_vec(&prompt).map_err(|error| Error::Preflight(error.to_string()))
 }
 
 impl Runtime {
@@ -135,17 +161,20 @@ impl Runtime {
             .agent_bindings
             .get(target)
             .ok_or_else(|| Error::Preflight(format!("missing frozen Agent for {target}")))?;
-        let prompt = render_consultation_prompt(
+        let store = self.store()?;
+        let workspace = ExecutionWorkspace::open(&store.workspace_for_run(run_id)?)?;
+        let artifacts = ArtifactStore::open(&self.config.data_root.join("artifacts"))?;
+        let continuation = self.chat_continuation(run_id, &store, &artifacts)?;
+        drop(store);
+        let prompt = consultation_prompt(
             target,
             source,
             source_attempt_id,
             &run.goal,
             &producer.result.as_ref().ok_or(Error::Conflict)?.output,
             run.capability_configurations.get(target),
+            continuation,
         )?;
-        let workspace = run
-            .workspace
-            .ok_or_else(|| Error::Preflight("run workspace is not ready".into()))?;
         let attempt_dir = self
             .config
             .data_root
@@ -168,7 +197,7 @@ impl Runtime {
                 .map_err(|error| Error::Preflight(error.to_string()))?;
             let session = persistent_provider_config(
                 binding,
-                workspace,
+                workspace.root().to_path_buf(),
                 attempt_dir.join("diagnostics"),
                 Sandbox::ReadOnly,
                 attempt_dir.join("sessions"),
@@ -194,26 +223,31 @@ impl Runtime {
         } else {
             let invocation = provider_execution(
                 binding,
-                workspace,
+                workspace.root().to_path_buf(),
                 schema_path,
                 attempt_dir.join("result.json"),
                 attempt_dir.join("diagnostics"),
                 Sandbox::ReadOnly,
                 &self.config,
             );
-            executor::invoke(&invocation, &prompt, move |event| match event {
-                ProviderLifecycle::Spawned(identity) => {
-                    registration.store()?.register_consultation_process(
-                        &registered_id,
-                        &registered_run,
-                        &registered_attempt,
-                        &registered_target,
-                        generation,
-                        &identity,
-                    )
-                }
-                ProviderLifecycle::Progress(_) => Ok(()),
-            })
+            executor::invoke_in_workspace(
+                &invocation,
+                &prompt,
+                workspace.is_folder(),
+                move |event| match event {
+                    ProviderLifecycle::Spawned(identity) => {
+                        registration.store()?.register_consultation_process(
+                            &registered_id,
+                            &registered_run,
+                            &registered_attempt,
+                            &registered_target,
+                            generation,
+                            &identity,
+                        )
+                    }
+                    ProviderLifecycle::Progress(_) => Ok(()),
+                },
+            )
             .await
         };
         self.store()?.finish_consultation_process(&process_id)?;

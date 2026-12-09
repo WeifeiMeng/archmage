@@ -79,6 +79,87 @@ fn flow_graph_accepts_feedback_cycle_and_preserves_legacy_mode() {
     assert_eq!(serde_json::to_value(&flow).unwrap()["mode"], "flow");
 }
 
+fn routed_graph_json() -> serde_json::Value {
+    serde_json::json!({
+        "mode": "routed",
+        "nodes": [{"capability": "coder", "x": 120, "y": 120}],
+        "edges": []
+    })
+}
+
+#[test]
+fn routed_team_persists_a_single_member_without_topology() {
+    let json = routed_graph_json();
+    let graph: TeamGraph = serde_json::from_value(json.clone()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&temp.path().join("archmage.db")).unwrap();
+    let saved = store.create_team("Coding Team", &graph).unwrap();
+    assert_eq!(
+        serde_json::to_value(store.team(&saved.id).unwrap().graph).unwrap(),
+        json
+    );
+}
+
+#[test]
+fn routed_graph_rejects_empty_or_invalid_members() {
+    for nodes in [
+        serde_json::json!([]),
+        serde_json::json!([{"capability": "unknown", "x": 120, "y": 120}]),
+        serde_json::json!([{"capability": "coder", "x": -1, "y": 120}]),
+        serde_json::json!([
+            {"capability": "coder", "x": 120, "y": 120},
+            {"capability": "coder", "x": 240, "y": 120}
+        ]),
+    ] {
+        let mut json = routed_graph_json();
+        json["nodes"] = nodes;
+        let graph: TeamGraph = serde_json::from_value(json).unwrap();
+        assert!(graph.validate().is_err());
+    }
+}
+
+#[test]
+fn routed_graph_accepts_a_custom_key_but_requires_a_saved_capability() {
+    let mut json = routed_graph_json();
+    json["nodes"][0]["capability"] = "custom-9b478efd-0932-49b9-aeac-c2c362439829".into();
+    let graph: TeamGraph = serde_json::from_value(json).unwrap();
+    graph.validate().unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&temp.path().join("archmage.db")).unwrap();
+    assert!(store.create_team("Unknown member", &graph).is_err());
+    let team = store.team("default").unwrap();
+    assert!(
+        store
+            .save_team(&team.id, team.revision, "Unknown member", &graph)
+            .is_err()
+    );
+}
+
+#[test]
+fn routed_graph_rejects_fixed_topology() {
+    let mut json = routed_graph_json();
+    json["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"capability": "reviewer", "x": 240, "y": 120}));
+    let graph: TeamGraph = serde_json::from_value(json.clone()).unwrap();
+    graph.validate().unwrap();
+    for (field, value) in [
+        (
+            "edges",
+            serde_json::json!([{"from": "coder", "to": "reviewer"}]),
+        ),
+        ("entry", serde_json::json!("coder")),
+        ("terminal", serde_json::json!("reviewer")),
+    ] {
+        let mut json = json.clone();
+        json[field] = value;
+        let graph: TeamGraph = serde_json::from_value(json).unwrap();
+        assert!(graph.validate().is_err(), "accepted fixed field {field}");
+    }
+}
+
 #[test]
 fn graph_rejects_singleton_and_disconnected_members() {
     let mut graph = TeamGraph {
@@ -130,7 +211,7 @@ fn schema_ten_seeds_default_team_and_preserves_existing_data() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("archmage.db");
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 18);
+    assert_eq!(store.schema_version().unwrap(), 22);
     assert_eq!(store.teams().unwrap().len(), 1);
     assert_eq!(store.teams().unwrap()[0].id, "default");
     assert_eq!(store.capability_bindings().unwrap().len(), 4);

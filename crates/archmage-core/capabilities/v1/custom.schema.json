@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "summary_markdown", "details_markdown"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1" },
+    "status": { "type": "string", "enum": ["completed", "blocked"] },
+    "summary_markdown": { "type": "string" },
+    "details_markdown": { "type": "string" }
+  }
+}

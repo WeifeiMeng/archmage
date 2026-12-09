@@ -18,6 +18,7 @@ pub const REQUIRED_FLAGS: &[&str] = &[
     "--output-schema",
     "--output-last-message",
 ];
+pub(crate) const FOLDER_FLAG: &str = "--skip-git-repo-check";
 
 pub fn validate_help(help: &str) -> Result<()> {
     let missing: Vec<_> = REQUIRED_FLAGS
@@ -41,6 +42,11 @@ pub struct LocalTools {
     pub codex_version: String,
     pub git_binary: PathBuf,
     pub git_version: String,
+}
+
+pub(crate) struct CodexExecutable {
+    pub binary: PathBuf,
+    pub version: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +165,25 @@ pub async fn invoke_with_observers(
     invocation: &CodexInvocation,
     prompt: &[u8],
     on_spawn: impl FnOnce(&ProcessIdentity) -> Result<()> + Send,
+    on_progress: impl FnMut(&super::progress::ProviderProgress) -> Result<()> + Send,
+) -> Result<CodexOutcome> {
+    invoke_with_binary(
+        &tools.codex_binary,
+        &tools.codex_version,
+        invocation,
+        prompt,
+        on_spawn,
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn invoke_with_binary(
+    binary: &Path,
+    version: &str,
+    invocation: &CodexInvocation,
+    prompt: &[u8],
+    on_spawn: impl FnOnce(&ProcessIdentity) -> Result<()> + Send,
     mut on_progress: impl FnMut(&super::progress::ProviderProgress) -> Result<()> + Send,
 ) -> Result<CodexOutcome> {
     if !invocation.repository.is_dir() || !invocation.schema_path.is_file() {
@@ -176,7 +201,7 @@ pub async fn invoke_with_observers(
     let mut events = Vec::new();
     let args = invocation.argv();
     let captured = capture_observed_with_identity(
-        &tools.codex_binary,
+        binary,
         &args,
         Some(&invocation.repository),
         prompt,
@@ -204,7 +229,7 @@ pub async fn invoke_with_observers(
     event_log.sync_all()?;
     stderr_log.sync_all()?;
     let metadata = serde_json::json!({
-        "codex_version": tools.codex_version,
+        "codex_version": version,
         "argv": args.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>(),
         "exit_code": captured.as_ref().ok().and_then(|value| value.code),
         "capture_error": captured.as_ref().err().map(ToString::to_string),
@@ -325,6 +350,24 @@ pub async fn inspect() -> Result<LocalTools> {
 }
 
 pub async fn inspect_at(codex_binary: Option<&Path>) -> Result<LocalTools> {
+    let codex = inspect_executable_at(codex_binary, false).await?;
+    let git_binary = find_executable("git")?;
+    let git_version = text_command(&git_binary, &["--version"])
+        .await?
+        .trim()
+        .to_owned();
+    Ok(LocalTools {
+        codex_binary: codex.binary,
+        codex_version: codex.version,
+        git_binary,
+        git_version,
+    })
+}
+
+pub(crate) async fn inspect_executable_at(
+    codex_binary: Option<&Path>,
+    folder: bool,
+) -> Result<CodexExecutable> {
     let codex_binary = match codex_binary {
         Some(path) => {
             if !path.is_file() {
@@ -347,21 +390,20 @@ pub async fn inspect_at(codex_binary: Option<&Path>) -> Result<LocalTools> {
         }
         None => find_executable("codex")?,
     };
-    let git_binary = find_executable("git")?;
-    let codex_version = text_command(&codex_binary, &["--version"])
+    let version = text_command(&codex_binary, &["--version"])
         .await?
         .trim()
         .to_owned();
-    validate_help(&text_command(&codex_binary, &["exec", "--help"]).await?)?;
-    let git_version = text_command(&git_binary, &["--version"])
-        .await?
-        .trim()
-        .to_owned();
-    Ok(LocalTools {
-        codex_binary,
-        codex_version,
-        git_binary,
-        git_version,
+    let help = text_command(&codex_binary, &["exec", "--help"]).await?;
+    validate_help(&help)?;
+    if folder && !help.split_whitespace().any(|word| word == FOLDER_FLAG) {
+        return Err(Error::Preflight(format!(
+            "Codex needs {FOLDER_FLAG} to run in a regular folder"
+        )));
+    }
+    Ok(CodexExecutable {
+        binary: codex_binary,
+        version,
     })
 }
 

@@ -1,45 +1,45 @@
-import type { AppView, CapabilityKey, RunSnapshot, Team, TeamEdge, TeamGraph } from "./model";
+import { BUILT_IN_CAPABILITIES, isBuiltInCapability, type AppView, type CapabilityKey, type RunSnapshot, type Team, type TeamEdge, type TeamGraph } from "./model";
 
-export const TEAM_CAPABILITIES: CapabilityKey[] = ["designer", "coder", "tester", "reviewer"];
-export const teamEdgeId = (edge: TeamEdge) => `${edge.from}-${edge.to}`;
-export function teamEdgePath(graph: TeamGraph, edge: TeamEdge): string {
-  const from = graph.nodes.find((node) => node.capability === edge.from);
-  const to = graph.nodes.find((node) => node.capability === edge.to);
-  if (!from || !to) return "";
-  const forward = from.x <= to.x;
-  const reciprocal = graph.edges.some((other) => other.from === edge.to && other.to === edge.from);
-  const x1 = from.x + (forward ? 166 : 0);
-  const x2 = to.x + (forward ? 0 : 166);
-  const y1 = from.y + 44;
-  const y2 = to.y + 44;
-  const bend = reciprocal ? (forward ? -52 : 52) : 0;
-  const middle = (x1 + x2) / 2;
-  return `M ${x1} ${y1} Q ${middle} ${(y1 + y2) / 2 + bend} ${x2} ${y2}`;
+export const MAX_ROUTED_TEAM_MEMBERS = 16;
+
+function capabilityOrder(key: CapabilityKey): number {
+  return isBuiltInCapability(key) ? BUILT_IN_CAPABILITIES.indexOf(key) : BUILT_IN_CAPABILITIES.length;
 }
-const clamp = (value: number, max: number) => Math.max(0, Math.min(max, value));
 
 export function toggleTeamCapability(graph: TeamGraph, key: CapabilityKey): TeamGraph {
   if (graph.nodes.some((node) => node.capability === key)) {
     return { ...graph, nodes: graph.nodes.filter((node) => node.capability !== key), edges: graph.edges.filter((edge) => edge.from !== key && edge.to !== key), entry: graph.entry === key ? null : graph.entry, terminal: graph.terminal === key ? null : graph.terminal };
   }
-  const index = TEAM_CAPABILITIES.indexOf(key);
-  return { ...graph, nodes: [...graph.nodes, { capability: key, x: 100 + index * 240, y: 120 }].sort((a, b) => TEAM_CAPABILITIES.indexOf(a.capability) - TEAM_CAPABILITIES.indexOf(b.capability)) };
+  if (graph.mode === "routed" ? graph.nodes.length >= MAX_ROUTED_TEAM_MEMBERS : !isBuiltInCapability(key)) return graph;
+  const index = capabilityOrder(key);
+  const node = graph.mode === "routed" ? { capability: key, x: 0, y: 0 } : { capability: key, x: 100 + index * 240, y: 120 };
+  return { ...graph, nodes: [...graph.nodes, node].sort((a, b) => capabilityOrder(a.capability) - capabilityOrder(b.capability)) };
 }
 
 export function toggleTeamEdge(graph: TeamGraph, edge: TeamEdge): TeamGraph {
-  if (edge.from === edge.to || (graph.mode !== "flow" && TEAM_CAPABILITIES.indexOf(edge.from) >= TEAM_CAPABILITIES.indexOf(edge.to)) ||
+  if (graph.mode === "routed" || edge.from === edge.to || (graph.mode !== "flow" && capabilityOrder(edge.from) >= capabilityOrder(edge.to)) ||
     !graph.nodes.some((node) => node.capability === edge.from) ||
     !graph.nodes.some((node) => node.capability === edge.to)) return graph;
-  const exists = graph.edges.some((item) => teamEdgeId(item) === teamEdgeId(edge));
-  return { ...graph, edges: exists ? graph.edges.filter((item) => teamEdgeId(item) !== teamEdgeId(edge)) : [...graph.edges, edge] };
+  const matches = (item: TeamEdge) => item.from === edge.from && item.to === edge.to;
+  const edges = graph.edges.some(matches) ? graph.edges.filter((item) => !matches(item)) : [...graph.edges, edge];
+  return { ...graph, edges };
 }
 
-export function createTeamEdge(graph: TeamGraph, edge: TeamEdge): TeamGraph {
-  if (graph.edges.some((item) => teamEdgeId(item) === teamEdgeId(edge))) return graph;
-  return toggleTeamEdge(graph, edge);
+export function routedTeamGraph(nodes: TeamGraph["nodes"] = []): TeamGraph {
+  return {
+    mode: "routed",
+    nodes: nodes.map(({ capability }) => ({ capability, x: 0, y: 0 })),
+    edges: [],
+    entry: null,
+    terminal: null,
+  };
 }
 
 export function teamGraphIssue(graph: TeamGraph): string | null {
+  if (graph.mode === "routed") {
+    if (graph.nodes.length === 0) return "至少选择一个能力。";
+    return graph.nodes.length > MAX_ROUTED_TEAM_MEMBERS ? `最多选择 ${MAX_ROUTED_TEAM_MEMBERS} 个能力。` : null;
+  }
   if (graph.nodes.length < 2) return "至少选择两个能力。";
   const selected = new Set(graph.nodes.map((node) => node.capability));
   if (graph.mode === "flow") {
@@ -59,14 +59,10 @@ export function teamGraphIssue(graph: TeamGraph): string | null {
   const roots = graph.nodes.filter((node) => !graph.edges.some((edge) => edge.to === node.capability));
   if (roots.length !== 1) return "请从一个入口连接所有能力。";
   const reached = new Set<CapabilityKey>([roots[0].capability]);
-  for (const key of TEAM_CAPABILITIES) {
+  for (const key of BUILT_IN_CAPABILITIES) {
     if (reached.has(key)) graph.edges.filter((edge) => edge.from === key).forEach((edge) => reached.add(edge.to));
   }
   return reached.size === selected.size ? null : "团队中不能有孤立能力。";
-}
-
-export function moveTeamNode(graph: TeamGraph, key: CapabilityKey, x: number, y: number): TeamGraph {
-  return { ...graph, nodes: graph.nodes.map((node) => node.capability === key ? { ...node, x: clamp(Math.round(x), 820), y: clamp(Math.round(y), 240) } : node) };
 }
 
 export function isTeamDirty(saved: Team | undefined, name: string, graph: TeamGraph | null): boolean {

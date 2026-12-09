@@ -249,6 +249,35 @@ fn nonblank(value: &str, field: &str) -> Result<()> {
     }
 }
 
+pub(crate) const CUSTOM_OUTPUT_SCHEMA: &str = include_str!("../capabilities/v1/custom.schema.json");
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CustomStatus {
+    Completed,
+    Blocked,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CustomOutput {
+    schema_version: String,
+    #[serde(rename = "status")]
+    _status: CustomStatus,
+    summary_markdown: String,
+    #[serde(rename = "details_markdown")]
+    _details_markdown: String,
+}
+
+pub(crate) fn validate_custom_output(bytes: &[u8]) -> Result<Value> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|error| invalid(error.to_string()))?;
+    let output: CustomOutput =
+        serde_json::from_value(value.clone()).map_err(|error| invalid(error.to_string()))?;
+    version(&output.schema_version)?;
+    nonblank(&output.summary_markdown, "summary_markdown")?;
+    Ok(value)
+}
+
 pub fn validate_builtin_schemas() -> Result<()> {
     for kind in [
         CapabilityKind::Designer,
@@ -263,12 +292,14 @@ pub fn validate_builtin_schemas() -> Result<()> {
         }
         require_explicit_types(&value)?;
     }
-    let value: Value =
-        serde_json::from_str(CONSULTATION_SCHEMA).map_err(|e| invalid(e.to_string()))?;
-    if value["type"] != "object" || value["additionalProperties"] != false {
-        return Err(invalid("consultation schema root must be strict object"));
+    for schema in [CONSULTATION_SCHEMA, CUSTOM_OUTPUT_SCHEMA] {
+        let value: Value =
+            serde_json::from_str(schema).map_err(|error| invalid(error.to_string()))?;
+        if value["type"] != "object" || value["additionalProperties"] != false {
+            return Err(invalid("schema root must be strict object"));
+        }
+        require_explicit_types(&value)?;
     }
-    require_explicit_types(&value)?;
     Ok(())
 }
 
@@ -388,4 +419,22 @@ pub fn validate_output(
         }
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod custom_capability_tests {
+    use super::*;
+
+    #[test]
+    fn custom_results_require_a_summary_and_cannot_choose_the_next_capability() {
+        let completed = br#"{"schema_version":"1","status":"completed","summary_markdown":"Analyzed report","details_markdown":"Two inconsistencies found"}"#;
+        assert_eq!(
+            validate_custom_output(completed).unwrap()["status"],
+            "completed"
+        );
+        let shortcut = br#"{"schema_version":"1","status":"completed","summary_markdown":"Analyzed report","details_markdown":"","next":"coder"}"#;
+        assert!(validate_custom_output(shortcut).is_err());
+        let blank = br#"{"schema_version":"1","status":"blocked","summary_markdown":" ","details_markdown":""}"#;
+        assert!(validate_custom_output(blank).is_err());
+    }
 }

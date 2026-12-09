@@ -20,7 +20,7 @@ describe("capability topology", () => {
     expect(shouldConfirmCapabilityExit("capabilities", "agents", false)).toBe(false);
     expect(shouldConfirmCapabilityExit("runs", "agents", true)).toBe(false);
   });
-  it("keeps role, Skill, Tool, and Agent changes in one draft", () => {
+  it("keeps icon, role, Skill, Tool, and Agent changes in one draft", () => {
     const current: CapabilityConfiguration = {
       key: "designer", displayName: "Designer", description: "内置职责",
       extraInstructions: "existing instruction", agentInstanceId: "codex-a",
@@ -30,6 +30,9 @@ describe("capability topology", () => {
     };
     const draft = capabilityDraft(current);
     expect(isCapabilityDirty(current, draft)).toBe(false);
+    draft.icon = "compass";
+    expect(isCapabilityDirty(current, draft)).toBe(true);
+    draft.icon = "default";
     draft.skills[0].purpose = "Explore better ideas";
     expect(isCapabilityDirty(current, draft)).toBe(true);
     draft.skills[0].purpose = "Explore ideas";
@@ -45,7 +48,7 @@ describe("capability topology", () => {
     draft.tools.push({ name: "web_search", purpose: "Research unfamiliar facts" });
     expect(isCapabilityDirty(current, draft)).toBe(true);
     expect(draft).toEqual({
-      key: "designer", displayName: "Designer", description: "内置职责",
+      key: "designer", displayName: "Designer", description: "内置职责", icon: "default",
       extraInstructions: "New role guidance", agentInstanceId: "codex-b", revision: 3,
       skills: [{ name: "brainstorming", purpose: "Explore ideas" }],
       tools: [{ name: "web_search", purpose: "Research unfamiliar facts" }],

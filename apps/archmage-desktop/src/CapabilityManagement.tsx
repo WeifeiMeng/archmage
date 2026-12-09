@@ -1,40 +1,50 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { ArrowRight, CircleAlert, LoaderCircle, Plus, RefreshCw, Save, Settings2, Trash2 } from "lucide-react";
+import { BookOpen, Check, CircleAlert, Info, LoaderCircle, Plus, RefreshCw, Save, Trash2, Wrench } from "lucide-react";
 import { api } from "./api";
-import { ManagementHero, PageMetric } from "./ManagementHero";
-import { capabilityMetrics } from "./managementLayout";
+import { CapabilityCreateDialog } from "./CapabilityCreateDialog";
+import { CapabilityAgentOptions, CapabilityIconField, CapabilityWorkspaceField } from "./CapabilityFields";
+import { CapabilityIcon } from "./CapabilityIcon";
+import { ManagementHero } from "./ManagementHero";
 import {
+  BUILT_IN_CAPABILITIES,
   capabilityDraft,
   connectionLabel,
+  isBuiltInCapability,
   isCapabilityDirty,
   isSupportedProvider,
-  providerLabel,
+  type CapabilityConfiguration,
   type CapabilityConfigurationInput,
   type CapabilityKey,
   type CapabilityManagementSnapshot,
 } from "./model";
 
-const order: CapabilityKey[] = ["designer", "coder", "tester", "reviewer"];
-
 export function CapabilityManagement({ onError, onDirtyChange }: { onError: (message: string) => void; onDirtyChange: (dirty: boolean) => void }) {
   const [snapshot, setSnapshot] = useState<CapabilityManagementSnapshot | null>(null);
-  const [selected, setSelected] = useState<CapabilityKey>("designer");
+  const [selected, setSelected] = useState<CapabilityKey | null>(null);
   const [draft, setDraft] = useState<CapabilityConfigurationInput | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const createButton = useRef<HTMLButtonElement>(null);
+
+  function applySnapshot(next: CapabilityManagementSnapshot, preferred: CapabilityKey | null) {
+    const configuration = next.configurations.find((item) => item.key === preferred)
+      ?? next.configurations.find((item) => item.key === "designer") ?? next.configurations[0];
+    setSnapshot(next);
+    setSelected(configuration?.key ?? null);
+    setDraft(configuration ? capabilityDraft(configuration) : null);
+  }
 
   async function reload() {
     setBusy(true);
     try {
       const next = await api.getCapabilityManagement();
-      setSnapshot(next);
-      const configuration = next.configurations.find((item) => item.key === selected);
-      setDraft(configuration ? capabilityDraft(configuration) : null);
+      applySnapshot(next, selected);
       setMessage(null);
     } catch (reason) {
-      setMessage(`读取 Capability 配置失败：${String(reason)}`);
+      setMessage(`读取能力配置失败：${String(reason)}`);
       onError(String(reason));
     } finally {
       setBusy(false);
@@ -43,11 +53,15 @@ export function CapabilityManagement({ onError, onDirtyChange }: { onError: (mes
 
   useEffect(() => {
     if (!isTauri()) return;
+    let active = true;
     api.getCapabilityManagement().then((next) => {
-      setSnapshot(next);
-      const configuration = next.configurations.find((item) => item.key === "designer");
-      setDraft(configuration ? capabilityDraft(configuration) : null);
-    }).catch((reason) => { setMessage(`读取 Capability 配置失败：${String(reason)}`); onError(String(reason)); });
+      if (active) applySnapshot(next, null);
+    }).catch((reason) => {
+      if (!active) return;
+      setMessage(`读取能力配置失败：${String(reason)}`);
+      onError(String(reason));
+    });
+    return () => { active = false; };
   }, [onError]);
 
   const saved = snapshot?.configurations.find((item) => item.key === selected);
@@ -55,20 +69,27 @@ export function CapabilityManagement({ onError, onDirtyChange }: { onError: (mes
   useEffect(() => { onDirtyChange(dirty); }, [dirty, onDirtyChange]);
   const instance = snapshot?.instances.find((item) => item.id === draft?.agentInstanceId);
   const availableInstances = snapshot?.instances.filter((item) => item.enabled && isSupportedProvider(item.providerKind)) ?? [];
-  const canSave = !!instance?.enabled && isSupportedProvider(instance.providerKind);
+  const canBind = !!instance?.enabled && isSupportedProvider(instance.providerKind);
+  const custom = !!saved && !isBuiltInCapability(saved.key);
+  const canSave = canBind && (!custom || (!!draft?.displayName.trim() && !!draft.description.trim()));
 
-  async function select(key: CapabilityKey) {
+  async function select(configuration: CapabilityConfiguration) {
+    const key = configuration.key;
     if (key === selected || !snapshot) return;
-    if (dirty && !await confirm("当前 Capability 有未保存的修改，确定放弃吗？", { title: "切换 Capability", kind: "warning" })) return;
+    if (dirty && !await confirm("当前能力有未保存的修改，确定放弃吗？", { title: "切换能力", kind: "warning" })) return;
     setSelected(key);
-    const configuration = snapshot.configurations.find((item) => item.key === key);
-    setDraft(configuration ? capabilityDraft(configuration) : null);
+    setDraft(capabilityDraft(configuration));
     setMessage(null);
   }
 
   async function refresh() {
-    if (dirty && !await confirm("重新加载会放弃当前未保存的修改，确定继续吗？", { title: "刷新 Capability", kind: "warning" })) return;
+    if (dirty && !await confirm("重新加载会放弃当前未保存的修改，确定继续吗？", { title: "刷新能力", kind: "warning" })) return;
     await reload();
+  }
+
+  async function openCreate() {
+    if (dirty && !await confirm("创建新能力后将切换到新配置，确定放弃当前未保存的修改吗？", { title: "新建能力", kind: "warning" })) return;
+    setCreating(true);
   }
 
   async function save() {
@@ -76,11 +97,10 @@ export function CapabilityManagement({ onError, onDirtyChange }: { onError: (mes
     setBusy(true);
     setMessage(null);
     try {
-      const next = await api.saveCapabilityConfiguration(draft);
-      setSnapshot(next);
-      const configuration = next.configurations.find((item) => item.key === selected);
-      setDraft(configuration ? capabilityDraft(configuration) : null);
-      setMessage("Capability 配置已保存，仅影响之后创建的 Run。");
+      const input = custom ? { ...draft, displayName: draft.displayName.trim(), description: draft.description.trim() } : draft;
+      const next = await api.saveCapabilityConfiguration(input);
+      applySnapshot(next, selected);
+      setMessage("能力配置已保存，仅影响之后创建的 Run。");
     } catch (reason) {
       const detail = String(reason);
       setMessage(detail.includes("refresh and retry") ? "配置已在别处更新。请刷新后重新编辑。" : `保存失败：${detail}`);
@@ -90,40 +110,119 @@ export function CapabilityManagement({ onError, onDirtyChange }: { onError: (mes
     }
   }
 
-  const hero = (summary?: ReturnType<typeof capabilityMetrics>) => <ManagementHero
-    eyebrow="CAPABILITY MANAGEMENT"
-    title="Capability 管理"
-    description="为每个能力配置角色指引、Skills、Tools 和执行 Agent；协作关系仍由团队管理负责。"
-    actions={snapshot ? <button disabled={busy} onClick={refresh}><RefreshCw size={14} />重新加载</button> : undefined}
-    summary={summary && <>
-      <PageMetric label="固定能力" value={summary.capabilities} tone="ready" />
-      <PageMetric label="Agent 已绑定" value={summary.bound} tone={summary.bound === summary.capabilities ? "ready" : "warning"} />
-      <PageMetric label="Skills" value={summary.skills} />
-      <PageMetric label="Tools" value={summary.tools} />
+  const hero = <ManagementHero
+    title="能力管理"
+    description="配置团队成员的职责、执行 Agent 和工作指引。"
+    actions={snapshot && <>
+      <button type="button" title="重新加载能力" aria-label="重新加载能力" disabled={busy} onClick={refresh}><RefreshCw size={16} /></button>
+      <button ref={createButton} type="button" className="cap-primary-button" disabled={busy} onClick={openCreate}><Plus size={17} />新建能力</button>
     </>}
   />;
 
-  if (!isTauri()) return <section className="capabilities-view">{hero()}<div className="cap-feedback">当前是浏览器预览。请在 Tauri 桌面窗口查看真实 Agent 绑定。</div></section>;
-  if (!snapshot) return <section className="capabilities-view">{hero()}<div className="cap-feedback">{busy ? <LoaderCircle className="spin" size={18} /> : <CircleAlert size={18} />}{message ?? "正在读取 Capability 配置…"}{!busy && <button onClick={reload}>重试</button>}</div></section>;
+  if (!isTauri()) return <section className="capabilities-view">{hero}<div className="cap-feedback">请在 Archmage 桌面应用中查看 Agent 绑定。</div></section>;
+  if (!snapshot) return <section className="capabilities-view">{hero}<div className="cap-feedback">{message ? <CircleAlert size={18} /> : <LoaderCircle className="spin" size={18} />}{message ?? "正在读取能力配置…"}{message && !busy && <button type="button" onClick={reload}>重试</button>}</div></section>;
 
-  const metrics = capabilityMetrics(snapshot);
-
+  const configurations = [
+    ...BUILT_IN_CAPABILITIES.flatMap((key) => snapshot.configurations.filter((item) => item.key === key)),
+    ...snapshot.configurations.filter((item) => !isBuiltInCapability(item.key)),
+  ];
   return <section className="capabilities-view">
-    {hero(metrics)}
+    {hero}
+    {creating && <CapabilityCreateDialog instances={availableInstances} trigger={createButton}
+      onDismiss={() => setCreating(false)} onCreated={(configuration) => {
+        applySnapshot({ ...snapshot, configurations: [...snapshot.configurations, configuration] }, configuration.key);
+        setMessage("能力已创建。");
+        setCreating(false);
+      }} />}
     <div className="capability-workspace">
-    <div className="capability-list" aria-label="能力列表"><div className="capability-rail-heading"><h2>能力列表</h2><p>选择一个能力编辑独立配置。</p></div>{order.map((key) => { const configuration = snapshot.configurations.find((item) => item.key === key); const agent = snapshot.instances.find((item) => item.id === configuration?.agentInstanceId); return <button key={key} type="button" className={selected === key ? "selected" : ""} aria-pressed={selected === key} disabled={busy} onClick={() => select(key)}><span>{key.toUpperCase()}</span><strong>{configuration?.displayName ?? key}</strong><small>{agent ? `${agent.displayName} · ${connectionLabel(agent.connectionState)}` : "Agent 未绑定"}</small><small>{configuration?.skills.length ?? 0} Skills · {configuration?.tools.length ?? 0} Tools</small></button>; })}</div>
-    {saved && draft && <div className="cap-editor" key={selected}>
-      <div className="cap-editor-heading"><span className="cap-editor-icon"><Settings2 size={19} /></span><div><p className="eyebrow">SELECTED CAPABILITY</p><h2>{saved.displayName}</h2><span>稳定标识：{selected} · 内置职责与输出契约保持固定</span></div></div>
-      <p className="cap-role-description">{saved.description}</p>
-      <div className="cap-fields">
-        <label>执行 Agent<select disabled={busy} value={draft.agentInstanceId} onChange={(event) => setDraft({ ...draft, agentInstanceId: event.target.value })}>{!availableInstances.some((item) => item.id === draft.agentInstanceId) && <option value={draft.agentInstanceId} disabled>{instance ? `${instance.displayName} · 已禁用` : "当前绑定不可用"}</option>}{availableInstances.map((item) => <option key={item.id} value={item.id}>{item.displayName} · {providerLabel(item.providerKind)}</option>)}</select><small>{instance ? `当前连接：${connectionLabel(instance.connectionState)}` : "当前绑定不可用，请先到 Agent 管理添加或启用实例。"}</small></label>
-        <label>角色补充提示词<textarea disabled={busy} rows={5} maxLength={8000} value={draft.extraInstructions} onChange={(event) => setDraft({ ...draft, extraInstructions: event.target.value })} placeholder="描述这个能力的工作风格、侧重点和交付偏好" /><small>会追加到内置职责之后；不替换内置输出契约。</small></label>
-      </div>
-      <div className="cap-guidance-grid">{(["skills", "tools"] as const).map((field) => <div className="cap-guidance" key={field}><div className="cap-guidance-header"><div><h3>{field === "skills" ? "Skills" : "Tools"}</h3><p>手动填写名称与用途，让执行 Agent 理解它们如何辅助当前能力。</p></div><button type="button" disabled={busy || draft[field].length >= 16} onClick={() => setDraft({ ...draft, [field]: [...draft[field], { name: "", purpose: "" }] })}><Plus size={14} />添加</button></div>{draft[field].length === 0 ? <p className="cap-guidance-empty">尚未配置</p> : draft[field].map((item, index) => <div className="cap-guidance-row" key={`${field}-${index}`}><input disabled={busy} aria-label={`${field} ${index + 1} 名称`} placeholder={field === "skills" ? "例如 brainstorming" : "例如 web_search"} maxLength={80} value={item.name} onChange={(event) => setDraft({ ...draft, [field]: draft[field].map((entry, entryIndex) => entryIndex === index ? { ...entry, name: event.target.value } : entry) })} /><input disabled={busy} aria-label={`${field} ${index + 1} 用途`} placeholder="用途说明" maxLength={500} value={item.purpose} onChange={(event) => setDraft({ ...draft, [field]: draft[field].map((entry, entryIndex) => entryIndex === index ? { ...entry, purpose: event.target.value } : entry) })} /><button type="button" disabled={busy} aria-label={`移除 ${field} ${item.name || index + 1}`} onClick={() => setDraft({ ...draft, [field]: draft[field].filter((_, entryIndex) => entryIndex !== index) })}><Trash2 size={15} /></button></div>)}</div>)}</div>
-      <p className="cap-advisory">Skill 和 Tool 是给 Agent 的提示词指引，不代表已安装或可用，也不会限制它使用其他工具。</p>
-      {message && <p className={`cap-message ${message.startsWith("Capability 配置已保存") ? "success" : "error"}`} role="status">{message}</p>}
-      <div className="cap-editor-actions"><p>配置修改只影响新 Run；已有 Run 保留当时冻结的配置。</p><button disabled={busy || !dirty || !canSave} onClick={save}>{busy ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存 Capability <ArrowRight size={14} /></button></div>
-    </div>}
+      {configurations.length > 0 ? <div className="capability-list" role="group" aria-label="能力列表">
+        {configurations.map((configuration) => {
+          const { key, icon, displayName } = configuration;
+          const agent = snapshot.instances.find((item) => item.id === configuration.agentInstanceId);
+          const active = selected === key;
+          return <button key={key} type="button" aria-pressed={active} disabled={busy} onClick={() => select(configuration)}>
+            <span className="capability-list-icon"><CapabilityIcon capability={key} icon={icon} size={18} /></span>
+            <span className="capability-list-copy">
+              <strong title={displayName}>{displayName}</strong>
+              <small title={agent?.displayName}>{agent?.displayName ?? "Agent 未绑定"}</small>
+            </span>
+            {active && <Check className="capability-selected-mark" size={14} aria-hidden="true" />}
+          </button>;
+        })}
+      </div> : <div className="cap-feedback">还没有能力。</div>}
+      {saved && draft && <article className="cap-editor" key={selected} aria-labelledby="cap-editor-title">
+        <header className="cap-editor-heading">
+          <span className="cap-editor-icon"><CapabilityIcon capability={saved.key} icon={draft.icon} size={26} /></span>
+          <div className="cap-editor-identity">
+            <h2 id="cap-editor-title">{saved.displayName}</h2>
+            {saved.description && <p>{saved.description}</p>}
+          </div>
+        </header>
+        <div className="cap-editor-body">
+          {custom && <div className="cap-custom-fields">
+            <label className="cap-form-field">
+              <span>能力名称</span>
+              <input disabled={busy} maxLength={80} value={draft.displayName}
+                onChange={(event) => setDraft({ ...draft, displayName: event.target.value })} />
+            </label>
+            <CapabilityWorkspaceField value={draft.workspaceAccess ?? "read_only"} disabled={busy}
+              onChange={(workspaceAccess) => setDraft({ ...draft, workspaceAccess })} />
+            <label className="cap-form-field cap-description-field">
+              <span>职责描述</span>
+              <textarea required disabled={busy} rows={3} maxLength={500} value={draft.description}
+                onChange={(event) => setDraft({ ...draft, description: event.target.value })} />
+            </label>
+          </div>}
+          <div className="cap-profile">
+            <CapabilityIconField capability={saved.key} value={draft.icon} disabled={busy}
+              onChange={(icon) => setDraft({ ...draft, icon })} />
+            <div className="cap-agent">
+              <label htmlFor="cap-execution-agent">执行 Agent</label>
+              <select id="cap-execution-agent" disabled={busy} value={draft.agentInstanceId}
+                onChange={(event) => setDraft({ ...draft, agentInstanceId: event.target.value })}>
+                {!availableInstances.some((item) => item.id === draft.agentInstanceId) && <option value={draft.agentInstanceId} disabled>{instance ? `${instance.displayName} · 已禁用` : "当前绑定不可用"}</option>}
+                <CapabilityAgentOptions instances={availableInstances} />
+              </select>
+              {instance && canBind ? <p className="cap-agent-status"><i data-state={instance.connectionState} aria-hidden="true" />{connectionLabel(instance.connectionState)}</p>
+                : <p className="cap-field-help">请在 Agent 管理中添加或启用实例。</p>}
+            </div>
+          </div>
+          <div className="cap-instructions">
+            <label htmlFor="cap-instructions">补充提示词</label>
+            <p id="cap-instructions-help" className="cap-field-help">用来说明工作风格、侧重点或交付偏好。</p>
+            <textarea id="cap-instructions" aria-describedby="cap-instructions-help" disabled={busy} rows={4} maxLength={8000}
+              value={draft.extraInstructions} onChange={(event) => setDraft({ ...draft, extraInstructions: event.target.value })}
+              placeholder="例如，优先覆盖边界场景，并说明每项验证的结果。" />
+          </div>
+          <div className="cap-guidance-grid">
+            {(["skills", "tools"] as const).map((field) => {
+              const Icon = field === "skills" ? BookOpen : Wrench;
+              const name = field === "skills" ? "Skills" : "Tools";
+              return <section className="cap-guidance" key={field}>
+                <div className="cap-guidance-header">
+                  <h3><Icon size={17} aria-hidden="true" />{name}</h3>
+                  <button type="button" aria-label={`添加 ${name}`} disabled={busy || draft[field].length >= 16}
+                    onClick={() => setDraft({ ...draft, [field]: [...draft[field], { name: "", purpose: "" }] })}><Plus size={15} />添加</button>
+                </div>
+                {draft[field].length === 0 ? <p className="cap-guidance-empty">尚未添加 {name}</p> : draft[field].map((item, index) => <div className="cap-guidance-row" key={`${field}-${index}`}>
+                  <input disabled={busy} aria-label={`${field} ${index + 1} 名称`} placeholder={field === "skills" ? "例如 brainstorming" : "例如 web_search"} maxLength={80} value={item.name}
+                    onChange={(event) => setDraft({ ...draft, [field]: draft[field].map((entry, entryIndex) => entryIndex === index ? { ...entry, name: event.target.value } : entry) })} />
+                  <button type="button" disabled={busy} aria-label={`移除 ${field} ${item.name || index + 1}`}
+                    onClick={() => setDraft({ ...draft, [field]: draft[field].filter((_, entryIndex) => entryIndex !== index) })}><Trash2 size={16} /></button>
+                  <textarea disabled={busy} aria-label={`${field} ${index + 1} 用途`} placeholder="说明如何辅助当前角色" rows={2} maxLength={500} value={item.purpose}
+                    onChange={(event) => setDraft({ ...draft, [field]: draft[field].map((entry, entryIndex) => entryIndex === index ? { ...entry, purpose: event.target.value } : entry) })} />
+                </div>)}
+              </section>;
+            })}
+          </div>
+          <p className="cap-advisory"><Info size={15} aria-hidden="true" />Skills 和 Tools 作为 Agent 的工作指引，实际可用项由执行环境决定。</p>
+        </div>
+        <footer className="cap-editor-actions">
+          {message ? <p className={`cap-message ${message.startsWith("能力配置已保存") || message === "能力已创建。" ? "success" : "error"}`} role="status">{message}</p>
+            : <p>{dirty ? "有未保存的修改" : "配置修改将在新 Run 生效"}</p>}
+          <button type="button" disabled={busy || !dirty || !canSave} onClick={save}>{busy ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存能力</button>
+        </footer>
+      </article>}
     </div>
   </section>;
 }

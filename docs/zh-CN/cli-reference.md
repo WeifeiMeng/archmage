@@ -146,6 +146,10 @@ archmage run \
 
 `run` 不接受预制验收命令。Tester 能力背后的 Agent 会根据目标、仓库和上游产物自行决定测试与检查方法。
 
+Git worktree 默认以 detached HEAD 启动。需要新分支时，添加 `--target-branch <branch>`，所填分支名必须尚未存在。
+
+使用 `--team <team-id>` 选择指定 Team。动态路由 Team 读取同一 Archmage 数据目录下由桌面设置保存的 DeepSeek 路由模型配置。
+
 运行语义：
 
 1. 为 Run 创建隔离 Git worktree；

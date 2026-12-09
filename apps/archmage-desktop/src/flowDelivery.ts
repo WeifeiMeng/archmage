@@ -98,16 +98,17 @@ export function isSkippedDelivery(state: string): boolean {
  * without routing has not produced anything yet, so it has no sender.
  */
 export function deliverySender(delivery: FlowDelivery): CapabilityKey | null {
-  return delivery.routing ? delivery.target : null;
+  return delivery.routing && "decision" in delivery.routing ? delivery.target : null;
 }
 
 export function deliveryReceivers(delivery: FlowDelivery): CapabilityKey[] {
-  if (!delivery.routing || delivery.routing.decision === "complete" || delivery.routing.decision === "blocked") return [];
-  return delivery.routing.next;
+  const route = delivery.routing;
+  if (!route || !("decision" in route) || route.decision === "complete" || route.decision === "blocked") return [];
+  return route.next;
 }
 
 export function deliveryIsComplete(delivery: FlowDelivery): boolean {
-  return delivery.routing?.decision === "complete";
+  return Boolean(delivery.routing && "decision" in delivery.routing && delivery.routing.decision === "complete");
 }
 
 /** Column that carries the delivery card: always the capability being delivered to. */
@@ -261,7 +262,7 @@ export function flowSwimlaneRows(deliveries: FlowDelivery[]): FlowSwimlaneRow[] 
       cardLane: deliveryCardLane(delivery),
       laneLabels,
     };
-    if (delivery.routing) executed.add(delivery.target);
+    if (deliverySender(delivery)) executed.add(delivery.target);
     return row;
   });
 }

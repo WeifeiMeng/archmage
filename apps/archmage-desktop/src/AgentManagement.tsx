@@ -55,7 +55,7 @@ export function AgentManagement({ onError, onOpenCapabilities }: { onError: (mes
   }
 
   if (!isTauri()) return <section className="agents-view">
-    <ManagementHero title="Agent 管理" description="管理真实的本地连接并验证可用性；每种能力使用哪个实例，请前往 Capability 管理配置。" />
+    <ManagementHero title="Agent 管理" description="管理真实的本地连接并验证可用性；每种能力使用哪个实例，请前往 能力管理配置。" />
     <div className="agent-preview-note">当前是浏览器预览。请在 Tauri 桌面窗口查看和验证真实 Agent 连接。</div>
   </section>;
 
@@ -108,7 +108,7 @@ export function AgentManagementContent({ snapshot, busy, addingProvider, guidanc
   return <section className="agents-view">
     <ManagementHero
       title="Agent 管理"
-      description="管理真实的本地连接并验证可用性；每种能力使用哪个实例，请前往 Capability 管理配置。"
+      description="管理真实的本地连接并验证可用性；每种能力使用哪个实例，请前往 能力管理配置。"
       summary={metrics.map((metric) => <PageMetric key={metric.label} {...metric} />)}
     />
 
@@ -140,7 +140,7 @@ export function AgentManagementContent({ snapshot, busy, addingProvider, guidanc
       {snapshot.adapters.filter((adapter) => !adapter.supported).map((adapter) => <article className="agent-card unsupported" key={adapter.kind}><div className="agent-card-top"><span className="agent-logo"><Unplug size={19} /></span><div><h3>{adapter.displayName}</h3><span>Provider Adapter</span></div><span className="status-chip unsupported">尚未支持</span></div><p>Adapter 类型已保留，但当前版本不会创建连接、执行探测或承载能力。</p></article>)}
     </div>
 
-    <div className="agent-routing-handoff"><div><h2>下一步：配置能力路由</h2><p>为 Designer、Coder、Tester、Reviewer 分别选择执行 Agent。</p></div><button className="secondary-action" onClick={onOpenCapabilities}>打开 Capability 管理</button></div>
+    <div className="agent-routing-handoff"><div><h2>下一步：配置能力路由</h2><p>为 Designer、Coder、Tester、Reviewer 分别选择执行 Agent。</p></div><button className="secondary-action" onClick={onOpenCapabilities}>打开 能力管理</button></div>
   </section>;
 }
 

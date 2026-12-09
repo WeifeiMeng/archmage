@@ -2,19 +2,27 @@
 
 # 工作区与 Git
 
-## Run 基线
+## 桌面对话工作区
 
-创建 Run 时，Archmage 解析源仓库规范路径与当前 `HEAD`，该 commit 成为 Run 的不可变基线。
+项目固定一个源文件夹，项目中的对话从它继承目录。临时对话可以单独选择源文件夹。同一 Git 项目下的不同对话各自创建隔离 worktree。
+
+首轮发送前，输入框显示所选文件夹及执行位置。已有提交的 Git 仓库根目录使用隔离 worktree。普通文件夹、仓库子目录和空仓库直接作为执行目录。普通文件夹的改动记录来自前后两次文件快照，包含新增、修改和删除的相对路径。
+
+后续消息启动独立 Run，共用对话的实际执行目录，接收上一轮已校验的结果和产物引用。Runtime 校验目录身份，并在 Git 模式检查分支与 `HEAD`。同一个目录及其父子目录在 Run 执行和清理期间保持互斥。文件在两轮之间发生外部修改时，发送前确认采用当前内容。
+
+## Git 工作区基线
+
+创建 Git worktree 时，Archmage 解析源仓库规范路径与当前 `HEAD`，该 commit 成为工作区的不可变基线。
 
 源 worktree 中未提交的变更不会复制进 Run 工作区。系统会把这些变更的存在记录为警告，让用户明确 Run 从 `HEAD` 而不是 dirty working tree 开始。
 
 ## Worktree 生命周期
 
-每个 Workflow Run 获得：
+独立 Git Run 或 Git 对话的首轮获得以下工作区：
 
 ```text
-branch:    archmage/run-<run-id>
-worktree:  <archmage-data>/workspaces/<run-id>
+checkout:  detached HEAD，显式指定新分支名时使用该分支
+worktree:  <archmage-data>/worktrees/<run-id>
 baseline:  <source-repository HEAD at creation>
 ```
 

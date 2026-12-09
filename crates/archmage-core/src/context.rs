@@ -1,6 +1,6 @@
 use crate::{
     artifact::ArtifactStore,
-    capability::{CapabilityGuidance, CapabilityKind, GUIDANCE_NOTE},
+    capability::{CapabilityConfiguration, CapabilityGuidance, CapabilityKind, GUIDANCE_NOTE},
     error::{Error, Result},
     store::Store,
 };
@@ -133,7 +133,7 @@ pub fn resolve_context_with_revision(
     store: &Store,
 ) -> Result<ContextSnapshot> {
     resolve_context_internal(
-        kind,
+        ContextRole::Builtin(kind),
         prompt_version,
         extra_instructions,
         skills,
@@ -144,7 +144,7 @@ pub fn resolve_context_with_revision(
         artifacts,
         store,
         false,
-        false,
+        None,
     )
 }
 
@@ -162,7 +162,7 @@ pub fn resolve_context_for_team(
     store: &Store,
 ) -> Result<ContextSnapshot> {
     resolve_context_internal(
-        kind,
+        ContextRole::Builtin(kind),
         prompt_version,
         extra_instructions,
         skills,
@@ -173,7 +173,7 @@ pub fn resolve_context_for_team(
         artifacts,
         store,
         true,
-        false,
+        None,
     )
 }
 
@@ -189,8 +189,70 @@ pub fn resolve_context_for_flow(
     artifacts: &ArtifactStore,
     store: &Store,
 ) -> Result<ContextSnapshot> {
+    resolve_delivery_context(
+        ContextRole::Builtin(kind),
+        false,
+        prompt_version,
+        extra_instructions,
+        skills,
+        tools,
+        previous_output,
+        inputs,
+        artifacts,
+        store,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlowContext {
+    Fixed,
+    Routed,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ContextRole<'a> {
+    Builtin(CapabilityKind),
+    Custom(&'a CapabilityConfiguration),
+}
+
+impl<'a> ContextRole<'a> {
+    fn builtin(self) -> Result<CapabilityKind> {
+        match self {
+            Self::Builtin(kind) => Ok(kind),
+            Self::Custom(_) => Err(Error::Conflict),
+        }
+    }
+
+    fn key(self) -> &'a str {
+        match self {
+            Self::Builtin(kind) => kind.key(),
+            Self::Custom(config) => &config.key,
+        }
+    }
+
+    fn instructions(self) -> &'a str {
+        match self {
+            Self::Builtin(kind) => kind.prompt(),
+            Self::Custom(config) => &config.description,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_delivery_context(
+    role: ContextRole<'_>,
+    routed: bool,
+    prompt_version: &str,
+    extra_instructions: &str,
+    skills: &[CapabilityGuidance],
+    tools: &[CapabilityGuidance],
+    previous_output: Option<&Value>,
+    inputs: HashMap<String, ContextRef>,
+    artifacts: &ArtifactStore,
+    store: &Store,
+) -> Result<ContextSnapshot> {
     resolve_context_internal(
-        kind,
+        role,
         prompt_version,
         extra_instructions,
         skills,
@@ -201,42 +263,51 @@ pub fn resolve_context_for_flow(
         artifacts,
         store,
         false,
-        true,
+        Some(if routed {
+            FlowContext::Routed
+        } else {
+            FlowContext::Fixed
+        }),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_context_internal(
-    kind: CapabilityKind,
+    role: ContextRole<'_>,
     prompt_version: &str,
     extra_instructions: &str,
     skills: &[CapabilityGuidance],
     tools: &[CapabilityGuidance],
     revision_feedback: &[String],
     previous_output: Option<&Value>,
-    inputs: HashMap<String, ContextRef>,
+    mut inputs: HashMap<String, ContextRef>,
     artifacts: &ArtifactStore,
     store: &Store,
     team_mode: bool,
-    flow_mode: bool,
+    flow_mode: Option<FlowContext>,
 ) -> Result<ContextSnapshot> {
     if prompt_version.trim().is_empty() {
         return Err(Error::Preflight("context prompt version is blank".into()));
     }
-    let valid = if flow_mode {
+    let continuation = match inputs.remove("continuation") {
+        Some(ContextRef::WorkflowInput { value }) => Some(value),
+        Some(_) => return Err(Error::Preflight("invalid continuation binding".into())),
+        None => None,
+    };
+    let valid = if let Some(mode) = flow_mode {
         inputs.contains_key("goal")
             && inputs.contains_key("repo_view")
             && inputs.keys().all(|key| {
                 matches!(
                     key.as_str(),
                     "goal" | "repo_view" | "incoming" | "changeset" | "previous_result"
-                )
+                ) || (mode == FlowContext::Routed && key.starts_with("handoff_"))
             })
             && (!inputs.contains_key("changeset") || inputs.contains_key("incoming"))
     } else if team_mode {
-        valid_team_inputs(kind, &inputs)
+        valid_team_inputs(role.builtin()?, &inputs)
     } else {
-        let expected = required(kind);
+        let expected = required(role.builtin()?);
         inputs.len() == expected.len() && expected.iter().all(|key| inputs.contains_key(*key))
     };
     if !valid {
@@ -268,14 +339,18 @@ fn resolve_context_internal(
         bindings.insert(key, resolved);
     }
     handoffs.sort_by(|a, b| a.input_key.cmp(&b.input_key));
-    let mut manifest = json!({"schema_version":1,"capability":format!("{kind:?}").to_lowercase(),"prompt_version":prompt_version,"instructions":kind.prompt(),"bindings":bindings});
+    let mut manifest = json!({"schema_version":1,"capability":role.key(),"prompt_version":prompt_version,"instructions":role.instructions(),"bindings":bindings});
+    if let Some(continuation) = continuation {
+        manifest["continuation"] = continuation;
+        manifest["continuation_note"] = "These results describe a previous Run. Follow the current goal and use the current workspace and in-Run handoffs as evidence for this Run.".into();
+    }
     if !extra_instructions.is_empty() {
         manifest["extra_instructions"] = extra_instructions.into();
     }
     manifest["skills"] = json!(skills);
     manifest["tools"] = json!(tools);
     manifest["guidance_note"] = GUIDANCE_NOTE.into();
-    if flow_mode {
+    if flow_mode == Some(FlowContext::Fixed) {
         manifest["flow_instructions"] = "Return a deliverable matching this capability's schema and a routing decision. Use continue with one or more outgoing recipients to hand off your result; only the configured terminal capability may use complete with no recipients. Each recipient gets an independent new execution. Do not claim evidence that was not supplied.".into();
     }
     if !revision_feedback.is_empty() {

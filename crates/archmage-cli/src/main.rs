@@ -68,12 +68,23 @@ async fn execute(args: args::Args) -> archmage_core::error::Result<()> {
             );
             Ok(())
         }
-        args::Commands::Run { repo, goal } => {
+        args::Commands::Run {
+            repo,
+            goal,
+            target_branch,
+            team,
+        } => {
             let root = std::env::var_os("ARCHMAGE_HOME").map(std::path::PathBuf::from);
             let runtime = Runtime::open(Config::resolve(root.as_deref(), Some(&repo))?)?;
-            let request = RunRequest::new(repo, goal)?;
+            let mut request = RunRequest::new(repo, goal)?;
+            if let Some(branch) = target_branch {
+                request = request.with_target_branch(branch);
+            }
+            if let Some(team) = team {
+                request = request.with_team(team);
+            }
             let run_id = runtime.start_run(&request).await?;
-            eprintln!("Run {run_id} started with real Codex.");
+            eprintln!("Run {run_id} started.");
             let snapshot = runtime.run_to_terminal(&run_id).await?;
             println!(
                 "{}",

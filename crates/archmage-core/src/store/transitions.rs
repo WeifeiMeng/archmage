@@ -28,6 +28,32 @@ pub(crate) fn event(
     )?;
     Ok(())
 }
+
+pub(crate) fn insert_run_definition(
+    tx: &Transaction<'_>,
+    id: &str,
+    goal: &str,
+    nodes: &[&str],
+    definition: &Value,
+) -> Result<()> {
+    if goal.trim().is_empty() || nodes.is_empty() || nodes.iter().any(|s| s.trim().is_empty()) {
+        return Err(Error::Preflight(
+            "goal and node keys must be nonempty".into(),
+        ));
+    }
+    tx.execute(
+        "INSERT INTO runs(id,goal,state,definition_json) VALUES(?1,?2,'created',?3)",
+        params![id, goal, definition.to_string()],
+    )?;
+    for (ordinal, key) in nodes.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO node_runs(id,run_id,node_key,ordinal,state) VALUES(?1,?2,?3,?4,'pending')",
+            params![uuid::Uuid::new_v4().to_string(), id, key, ordinal as i64],
+        )?;
+    }
+    event(tx, id, "workflow.created", None, None, json!({}))
+}
+
 impl Store {
     pub fn persist_context(
         &mut self,
@@ -296,7 +322,7 @@ impl Store {
             "workspace.provisioning",
             None,
             None,
-            json!({"path":path,"branch":branch,"baseline":baseline}),
+            json!({"path":path,"branch":(!branch.is_empty()).then_some(branch),"baseline":baseline}),
         )?;
         tx.commit()?;
         Ok(())
@@ -330,24 +356,11 @@ impl Store {
         nodes: &[&str],
         definition: Value,
     ) -> Result<String> {
-        if goal.trim().is_empty() || nodes.is_empty() || nodes.iter().any(|s| s.trim().is_empty()) {
-            return Err(Error::Preflight(
-                "goal and node keys must be nonempty".into(),
-            ));
-        }
         let id = uuid::Uuid::new_v4().to_string();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO runs(id,goal,state,definition_json) VALUES(?1,?2,'created',?3)",
-            params![id, goal, definition.to_string()],
-        )?;
-        for (ordinal, key) in nodes.iter().enumerate() {
-            tx.execute("INSERT INTO node_runs(id,run_id,node_key,ordinal,state) VALUES(?1,?2,?3,?4,'pending')",
-                params![uuid::Uuid::new_v4().to_string(),id,key,ordinal as i64])?;
-        }
-        event(&tx, &id, "workflow.created", None, None, json!({}))?;
+        insert_run_definition(&tx, &id, goal, nodes, &definition)?;
         tx.commit()?;
         Ok(id)
     }
@@ -402,6 +415,8 @@ impl Store {
         changed(tx.execute(
             "UPDATE runs SET state='failed',revision=revision+1
              WHERE id=?1 AND revision=?2 AND state='running'
+             AND NOT EXISTS(SELECT 1 FROM chat_turns t JOIN control_requests c ON c.run_id=t.run_id
+                 WHERE t.run_id=?1 AND c.kind='cancel' AND c.state='requested')
              AND EXISTS(SELECT 1 FROM node_runs WHERE run_id=?1 AND state='failed')",
             params![id, revision],
         )?)?;

@@ -1,14 +1,27 @@
+import type { CapabilityIconId } from "./CapabilityIcon";
+
 export type RunRequest = { repository: string; goal: string; teamId?: string; targetBranch?: string };
 export type ProviderKind = "codex" | "deepseek_harness" | "qoder" | "claude" | "openclaw" | "hermes";
 export type ConnectionState = "unverified" | "ready" | "failed";
-export type CapabilityKey = "designer" | "coder" | "tester" | "reviewer";
+export const BUILT_IN_CAPABILITIES = ["designer", "coder", "tester", "reviewer"] as const;
+export type BuiltInCapabilityKey = typeof BUILT_IN_CAPABILITIES[number];
+export type CustomCapabilityKey = `custom-${string}`;
+export type CapabilityKey = BuiltInCapabilityKey | CustomCapabilityKey;
+export type CapabilityWorkspaceAccess = "read_only" | "workspace_write";
+
+export function isBuiltInCapability(key: CapabilityKey): key is BuiltInCapabilityKey {
+  return BUILT_IN_CAPABILITIES.some((builtIn) => builtIn === key);
+}
 
 export type TeamNode = { capability: CapabilityKey; x: number; y: number };
 export type TeamEdge = { from: CapabilityKey; to: CapabilityKey };
-export type TeamGraph = { nodes: TeamNode[]; edges: TeamEdge[]; mode?: "legacy" | "flow"; entry?: CapabilityKey | null; terminal?: CapabilityKey | null };
+export type TeamGraph = { nodes: TeamNode[]; edges: TeamEdge[]; mode?: "legacy" | "flow" | "routed"; entry?: CapabilityKey | null; terminal?: CapabilityKey | null };
 export type Team = { id: string; name: string; revision: number; graph: TeamGraph };
+export type ArchmageLlmView = { endpoint: string; model: string; hasApiKey: boolean; verifiedAt?: number | null };
+export type ArchmageLlmInput = { endpoint: string; model: string; apiKey?: string };
+
 export type TeamLoadState = "loading" | "ready" | "failed";
-export type AppView = "runs" | "agents" | "capabilities" | "teams" | "settings";
+export type AppView = "runs" | "agents" | "capabilities" | "teams" | "settings" | "archmage-llm";
 
 export type AgentInstallGuidance = {
   providerKind: ProviderKind;
@@ -72,6 +85,7 @@ export type CapabilityGuidance = { name: string; purpose: string };
 export type CapabilityConfiguration = {
   key: CapabilityKey;
   displayName: string;
+  icon?: CapabilityIconId;
   description: string;
   extraInstructions: string;
   skills: CapabilityGuidance[];
@@ -79,13 +93,17 @@ export type CapabilityConfiguration = {
   agentInstanceId: string;
   revision: number;
   promptVersion: string;
+  workspaceAccess?: CapabilityWorkspaceAccess;
 };
 
 export type CapabilityConfigurationInput = Omit<CapabilityConfiguration, "promptVersion">;
+export type CreateCapabilityInput = Pick<CapabilityConfiguration, "displayName" | "description" | "icon" | "agentInstanceId"> & {
+  workspaceAccess: CapabilityWorkspaceAccess;
+};
 
 export function capabilityDraft(current: CapabilityConfiguration): CapabilityConfigurationInput {
   const { promptVersion: _promptVersion, ...input } = current;
-  return { ...input, skills: current.skills.map((item) => ({ ...item })), tools: current.tools.map((item) => ({ ...item })) };
+  return { ...input, icon: current.icon ?? "default", skills: current.skills.map((item) => ({ ...item })), tools: current.tools.map((item) => ({ ...item })) };
 }
 
 export function isCapabilityDirty(current: CapabilityConfiguration, draft: CapabilityConfigurationInput): boolean {
@@ -96,6 +114,12 @@ export function capabilityDisplayName(configuration: Pick<CapabilityConfiguratio
   return configuration?.displayName || key[0].toUpperCase() + key.slice(1);
 }
 
+export function teamModeLabel(mode: TeamGraph["mode"]): string {
+  if (mode === "routed") return "动态路由";
+  if (mode === "flow") return "消息流";
+  return "历史咨询";
+}
+
 export function teamRunOverview(team: Team) {
   const name = (key: CapabilityKey) => capabilityDisplayName(undefined, key);
   const graph = team.graph;
@@ -104,7 +128,7 @@ export function teamRunOverview(team: Team) {
     routes: graph.edges.map((edge) => `${name(edge.from)} → ${name(edge.to)}`),
     detail: graph.mode === "flow"
       ? `入口 ${name(graph.entry!)} · 可完成 ${name(graph.terminal!)}`
-      : "历史咨询模式",
+      : graph.mode === "routed" ? "Archmage 根据任务和交付选择成员。" : "历史咨询模式",
   };
 }
 
@@ -159,7 +183,13 @@ export type NodeSnapshot = {
   } | null;
 };
 
-export type FlowDeliveryRouting = { decision: string; next: CapabilityKey[] };
+export type FixedDeliveryRouting = { decision: string; next: CapabilityKey[] };
+export type FlowDeliveryRouting = FixedDeliveryRouting | {
+  action: "dispatch";
+  capability_id: CapabilityKey;
+  artifact_ids: string[];
+  reason: string;
+};
 
 export type FlowDelivery = {
   id: string; runId: string; sequence: number;
@@ -250,7 +280,7 @@ export function agentInputIsComplete(input: Pick<AgentInstanceInput, "providerKi
     || Boolean(input.providerRoute?.trim() && input.model?.trim());
 }
 
-export function runBindingIssues(snapshot: AgentManagementSnapshot, capabilities: CapabilityKey[] = ["designer", "coder", "tester", "reviewer"]): string[] {
+export function runBindingIssues(snapshot: AgentManagementSnapshot, capabilities: readonly CapabilityKey[] = BUILT_IN_CAPABILITIES): string[] {
   return capabilities.flatMap((capability) => {
     const binding = snapshot.bindings.find((item) => item.capability === capability);
     if (!binding) return [`${capability}: 未绑定 Agent`];

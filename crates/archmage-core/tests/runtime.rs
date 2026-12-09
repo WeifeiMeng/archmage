@@ -1,5 +1,5 @@
 use archmage_core::{
-    capability::{CapabilityConfigurationInput, CapabilityGuidance},
+    capability::{CapabilityConfigurationInput, CapabilityGuidance, CapabilityIcon},
     config::Config,
     process::ProcessIdentity,
     runtime::{
@@ -398,6 +398,7 @@ fn changing_global_binding_does_not_change_existing_run() {
         .save_capability_configuration(&CapabilityConfigurationInput {
             key: "tester".into(),
             display_name: "QA".into(),
+            icon: Some(CapabilityIcon::Search),
             description: "New description".into(),
             extra_instructions: "Run focused checks first".into(),
             skills: vec![CapabilityGuidance {
@@ -414,6 +415,10 @@ fn changing_global_binding_does_not_change_existing_run() {
         .unwrap();
 
     let frozen = runtime.snapshot(&run_id).unwrap();
+    assert_eq!(
+        frozen.capability_configurations["tester"].icon,
+        CapabilityIcon::Default
+    );
     assert_eq!(
         frozen.agent_bindings["tester"].agent_instance_id,
         "codex-default"
@@ -438,6 +443,10 @@ fn changing_global_binding_does_not_change_existing_run() {
         .unwrap();
     let next = runtime.snapshot(&next_run).unwrap();
     assert_eq!(
+        next.capability_configurations["tester"].icon,
+        CapabilityIcon::Search
+    );
+    assert_eq!(
         next.capability_configurations["tester"].skills[0].name,
         "test-design"
     );
@@ -447,10 +456,14 @@ fn changing_global_binding_does_not_change_existing_run() {
     );
 
     rusqlite::Connection::open(data.join("archmage.db")).unwrap().execute(
-        "UPDATE runs SET definition_json=json_remove(definition_json,'$.capabilityConfigurations') WHERE id=?1",
+        "UPDATE runs SET definition_json=json_remove(definition_json,'$.capability_configurations.tester.icon') WHERE id=?1",
         [&run_id],
     ).unwrap();
     let legacy = runtime.snapshot(&run_id).unwrap();
+    assert_eq!(
+        legacy.capability_configurations["tester"].icon,
+        CapabilityIcon::Default
+    );
     assert_eq!(
         legacy.capability_configurations["tester"].display_name,
         "Tester"

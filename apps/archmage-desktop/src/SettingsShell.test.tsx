@@ -15,6 +15,7 @@ describe("SettingsShell", () => {
 
     expect(html).toContain("返回主界面");
     expect(html).toContain("外观");
+    expect(html).toContain("大模型接入点");
     expect(html).toContain("智能体管理");
     expect(html).toContain("能力管理");
     expect(html).toContain("团队管理");

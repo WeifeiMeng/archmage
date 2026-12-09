@@ -1,9 +1,16 @@
+mod chat;
 pub mod consultation;
 pub mod control;
 mod dispatch;
 mod flow;
+mod projects;
 mod recovery;
+mod routing;
 pub mod scheduler;
+
+pub use crate::store::chat::{ChatAttemptResult, ChatSummary, ChatTurn};
+pub use crate::store::projects::Project;
+pub use chat::{ChatFolder, ChatSubmission, ChatSubmitResult, ChatTurnRequest, PreparedChatRun};
 
 use crate::{
     agent::{AgentManagementSnapshot, AgentService, ProviderKind},
@@ -157,12 +164,15 @@ pub struct RunSnapshot {
     #[serde(default = "default_flow_step_limit")]
     pub flow_step_limit: usize,
     pub workspace: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) routing_model: Option<crate::routing::RoutingConfigRef>,
 }
 
 #[derive(Clone)]
 pub struct Runtime {
     pub(crate) config: Config,
     pub(crate) provider_pool: Arc<crate::provider::pool::ProviderPool>,
+    routing_settings: Arc<crate::routing::RoutingConfigStore>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -182,6 +192,8 @@ struct FrozenRunDefinition {
     pub(crate) nodes: Vec<String>,
     #[serde(default = "default_flow_step_limit")]
     pub(crate) flow_step_limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) routing_model: Option<crate::routing::RoutingConfigRef>,
 }
 
 fn default_flow_step_limit() -> usize {
@@ -194,6 +206,7 @@ impl Runtime {
         validate_builtin_schemas()?;
         Store::open(&config.data_root.join("archmage.db"))?;
         Ok(Self {
+            routing_settings: Arc::new(crate::routing::RoutingConfigStore::new(&config.data_root)),
             config,
             provider_pool: Arc::new(crate::provider::pool::ProviderPool::new()),
         })
@@ -229,12 +242,49 @@ impl Runtime {
         capability_configurations: BTreeMap<String, CapabilityConfiguration>,
         team: Team,
     ) -> Result<String> {
-        let nodes = BUILTIN_NODES
-            .into_iter()
-            .filter(|key| team.graph.nodes.iter().any(|node| node.capability == *key))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let definition = FrozenRunDefinition {
+        let definition = self.frozen_run_definition(
+            request,
+            repository,
+            agent_bindings,
+            capability_configurations,
+            team,
+        )?;
+        let value = serde_json::to_value(&definition)
+            .map_err(|error| Error::Preflight(error.to_string()))?;
+        self.store()?.create_run_definition(
+            &request.goal,
+            &definition
+                .nodes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            value,
+        )
+    }
+
+    fn frozen_run_definition(
+        &self,
+        request: &RunRequest,
+        repository: PathBuf,
+        agent_bindings: BTreeMap<String, FrozenAgentBinding>,
+        capability_configurations: BTreeMap<String, CapabilityConfiguration>,
+        team: Team,
+    ) -> Result<FrozenRunDefinition> {
+        let nodes = if team.graph.mode == crate::team::TeamMode::Routed {
+            team.graph
+                .nodes
+                .iter()
+                .map(|node| node.capability.clone())
+                .collect()
+        } else {
+            BUILTIN_NODES
+                .into_iter()
+                .filter(|key| team.graph.nodes.iter().any(|node| node.capability == *key))
+                .map(str::to_owned)
+                .collect()
+        };
+        let routing_model = self.freeze_routing_model(team.graph.mode)?;
+        Ok(FrozenRunDefinition {
             version: 7,
             repository,
             target_branch: request
@@ -247,35 +297,55 @@ impl Runtime {
             agent_bindings,
             capability_configurations,
             team: Some(team),
-            nodes: nodes.clone(),
+            nodes,
             flow_step_limit: FLOW_STEP_LIMIT,
-        };
-        let value = serde_json::to_value(definition)
-            .map_err(|error| Error::Preflight(error.to_string()))?;
-        self.store()?.create_run_definition(
-            &request.goal,
-            &nodes.iter().map(String::as_str).collect::<Vec<_>>(),
-            value,
-        )
+            routing_model,
+        })
     }
 
     pub async fn start_run(&self, request: &RunRequest) -> Result<String> {
         let repository = inspect_repository(&request.repository)?.root;
         let team = self.resolve_team(request)?;
         let (mut bindings, configurations) = self.frozen_capability_settings(&team.graph)?;
-        for (capability, binding) in &mut bindings {
+        self.preflight_agent_bindings(&mut bindings, false).await?;
+        let run_id = self.create_run_definition_with_bindings(
+            request,
+            repository,
+            bindings,
+            configurations,
+            team,
+        )?;
+        let mut store = self.store()?;
+        crate::workspace::provision(
+            &mut store,
+            &run_id,
+            &request.repository,
+            &self.config.data_root.join("worktrees"),
+            request.target_branch.as_deref(),
+        )?;
+        Ok(run_id)
+    }
+
+    async fn preflight_agent_bindings(
+        &self,
+        bindings: &mut BTreeMap<String, FrozenAgentBinding>,
+        folder: bool,
+    ) -> Result<()> {
+        for (capability, binding) in bindings {
             match binding.provider_kind {
                 ProviderKind::Codex => {
-                    let tools =
-                        crate::provider::codex::inspect_at(binding.executable_path.as_deref())
-                            .await
-                            .map_err(|error| {
-                                Error::Preflight(format!(
-                                    "capability {capability} uses Agent {}: {error}",
-                                    binding.agent_instance_id
-                                ))
-                            })?;
-                    binding.executable_path = Some(tools.codex_binary);
+                    let tools = crate::provider::codex::inspect_executable_at(
+                        binding.executable_path.as_deref(),
+                        folder,
+                    )
+                    .await
+                    .map_err(|error| {
+                        Error::Preflight(format!(
+                            "capability {capability} uses Agent {}: {error}",
+                            binding.agent_instance_id
+                        ))
+                    })?;
+                    binding.executable_path = Some(tools.binary);
                 }
                 ProviderKind::DeepseekHarness => {
                     let tools = crate::provider::deepseek_harness::inspect_at(
@@ -315,22 +385,7 @@ impl Runtime {
                 }
             }
         }
-        let run_id = self.create_run_definition_with_bindings(
-            request,
-            repository,
-            bindings,
-            configurations,
-            team,
-        )?;
-        let mut store = self.store()?;
-        crate::workspace::provision(
-            &mut store,
-            &run_id,
-            &request.repository,
-            &self.config.data_root.join("worktrees"),
-            request.target_branch.as_deref(),
-        )?;
-        Ok(run_id)
+        Ok(())
     }
 
     pub fn list_runs(&self) -> Result<Vec<RunSummary>> {
@@ -371,6 +426,7 @@ impl Runtime {
         let workspace = store
             .workspace_for_run(run_id)
             .ok()
+            .filter(|item| item.state == "ready")
             .map(|item| item.path.into());
         let configurations = if definition.capability_configurations.is_empty() {
             definition
@@ -407,6 +463,7 @@ impl Runtime {
             consultation_processes: store.consultation_processes_for_run(run_id)?,
             flow_deliveries: store.flow_deliveries(run_id)?,
             flow_step_limit: definition.flow_step_limit,
+            routing_model: definition.routing_model,
             workspace,
         })
     }
@@ -442,10 +499,7 @@ impl Runtime {
         let configurations = store.capability_configurations()?;
         let mut frozen = BTreeMap::new();
         let mut frozen_configurations = BTreeMap::new();
-        for capability in BUILTIN_NODES
-            .into_iter()
-            .filter(|key| graph.nodes.iter().any(|node| node.capability == *key))
-        {
+        for capability in graph.nodes.iter().map(|node| node.capability.as_str()) {
             let configuration = configurations
                 .iter()
                 .find(|configuration| configuration.key == capability)

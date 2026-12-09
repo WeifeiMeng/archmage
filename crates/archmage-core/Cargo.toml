@@ -18,6 +18,16 @@ sha2 = "0.10"
 libc = "0.2"
 fs2 = "0.4"
 agent-client-protocol.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls-no-alpn"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
 
 [dev-dependencies]
 tempfile.workspace = true

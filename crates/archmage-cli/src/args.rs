@@ -19,12 +19,18 @@ pub enum Commands {
         #[arg(long)]
         offline: bool,
     },
-    /// Execute the four-capability workflow with real local Codex.
+    /// Execute a task using the selected Team.
     Run {
         #[arg(long)]
         repo: PathBuf,
         #[arg(long, value_parser = nonblank)]
         goal: String,
+        /// Create this new branch for the Run. Omit for a detached worktree.
+        #[arg(long, value_parser = nonblank)]
+        target_branch: Option<String>,
+        /// Team ID from desktop settings. Omit to use the default Team.
+        #[arg(long, value_parser = nonblank)]
+        team: Option<String>,
     },
     /// Inspect a persisted run.
     Status {

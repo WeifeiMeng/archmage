@@ -1,10 +1,13 @@
 //! Transactional execution ledger. Scheduling, contract validation and OS ownership live above it.
 mod capabilities;
+pub(crate) mod chat;
 mod consultations;
 mod flow;
 pub use consultations::{Consultation, ConsultationProcessSnapshot};
 pub use flow::FlowDelivery;
+pub(crate) mod projects;
 mod recovery;
+pub(crate) mod routing;
 mod teams;
 pub(crate) mod transitions;
 use crate::{
@@ -90,6 +93,14 @@ pub struct WorkspaceRecord {
     pub common_dir: String,
     pub state: String,
     pub revision: i64,
+    pub kind: String,
+    pub directory_identity: Option<String>,
+}
+
+impl WorkspaceRecord {
+    pub(crate) fn branch_name(&self) -> Option<&str> {
+        (!self.branch.is_empty()).then_some(self.branch.as_str())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Handoff {
@@ -113,6 +124,18 @@ pub enum AttemptOutcome {
     Failed(String),
     Interrupted,
     Cancelled,
+}
+
+fn agent_is_bound(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM capability_bindings WHERE agent_instance_id=?1
+            UNION ALL
+            SELECT 1 FROM custom_capabilities WHERE agent_instance_id=?1
+        )",
+        [id],
+        |row| row.get(0),
+    )?)
 }
 
 impl Store {
@@ -172,6 +195,12 @@ impl Store {
             tx.execute_batch(include_str!("../../migrations/0016_deepseek_harness.sql"))?;
             tx.execute_batch(include_str!("../../migrations/0017_qoder.sql"))?;
             tx.execute_batch(include_str!("../../migrations/0018_blocked_flow.sql"))?;
+            tx.execute_batch(include_str!("../../migrations/0019_chats.sql"))?;
+            tx.execute_batch(include_str!("../../migrations/0020_capability_icons.sql"))?;
+            tx.execute_batch(include_str!("../../migrations/0021_projects.sql"))?;
+            tx.execute_batch(include_str!(
+                "../../migrations/0022_custom_capabilities.sql"
+            ))?;
         } else {
             let mut version: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
@@ -252,7 +281,25 @@ impl Store {
                 tx.execute_batch(include_str!("../../migrations/0018_blocked_flow.sql"))?;
                 version = 18;
             }
-            if version != 18 {
+            if version == 18 {
+                tx.execute_batch(include_str!("../../migrations/0019_chats.sql"))?;
+                version = 19;
+            }
+            if version == 19 {
+                tx.execute_batch(include_str!("../../migrations/0020_capability_icons.sql"))?;
+                version = 20;
+            }
+            if version == 20 {
+                tx.execute_batch(include_str!("../../migrations/0021_projects.sql"))?;
+                version = 21;
+            }
+            if version == 21 {
+                tx.execute_batch(include_str!(
+                    "../../migrations/0022_custom_capabilities.sql"
+                ))?;
+                version = 22;
+            }
+            if version != 22 {
                 return Err(Error::Preflight(format!(
                     "unsupported database schema {version}"
                 )));
@@ -330,6 +377,18 @@ impl Store {
         Ok(self.db.query_row("SELECT id,node_run_id,attempt_number,state,revision,output_json FROM attempts WHERE id=?1", [id], attempt_row)?)
     }
     pub fn workspace_for_run(&self, run: &str) -> Result<WorkspaceRecord> {
+        if let Some(chat) = self.chat_for_run(run)? {
+            if chat.workspace_kind == "folder" {
+                return chat.folder_workspace();
+            }
+            let mut record = self.owned_workspace(&chat.workspace_run_id)?;
+            record.directory_identity = chat.workspace_identity;
+            return Ok(record);
+        }
+        self.owned_workspace(run)
+    }
+
+    pub(crate) fn owned_workspace(&self, run: &str) -> Result<WorkspaceRecord> {
         Ok(self.db.query_row(
             "SELECT id,run_id,source_root,path,branch,baseline,common_dir,state,revision FROM workspaces WHERE run_id=?1",
             [run],
@@ -448,17 +507,13 @@ impl Store {
 
     pub fn save_agent_instance(&mut self, input: &AgentInstanceInput) -> Result<()> {
         input.validate()?;
-        if !input.enabled {
-            let bound: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM capability_bindings WHERE agent_instance_id=?1)",
-                [&input.id],
-                |row| row.get(0),
-            )?;
-            if bound {
-                return Err(Error::Preflight(
-                    "a bound agent instance cannot be disabled".into(),
-                ));
-            }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !input.enabled && agent_is_bound(&tx, &input.id)? {
+            return Err(Error::Preflight(
+                "a bound agent instance cannot be disabled".into(),
+            ));
         }
         let executable_path = input
             .executable_path
@@ -466,7 +521,7 @@ impl Store {
             .map(|path| path.to_string_lossy().into_owned());
         let provider_config_json = serde_json::to_string(&input.provider_config)
             .map_err(|error| Error::Preflight(error.to_string()))?;
-        self.db.execute(
+        tx.execute(
             "INSERT INTO agent_instances(
                 id,provider_kind,display_name,executable_path,provider_route,model,agent_name,
                 provider_config_json,enabled
@@ -527,24 +582,22 @@ impl Store {
                 input.enabled,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn delete_agent_instance(&mut self, id: &str) -> Result<()> {
-        let bound: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM capability_bindings WHERE agent_instance_id=?1)",
-            [id],
-            |row| row.get(0),
-        )?;
-        if bound {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if agent_is_bound(&tx, id)? {
             return Err(Error::Preflight(
                 "a bound agent instance cannot be deleted".into(),
             ));
         }
-        let changed = self
-            .db
-            .execute("DELETE FROM agent_instances WHERE id=?1", [id])?;
+        let changed = tx.execute("DELETE FROM agent_instances WHERE id=?1", [id])?;
         if changed == 1 {
+            tx.commit()?;
             Ok(())
         } else {
             Err(Error::Preflight(format!("unknown agent instance: {id}")))
@@ -553,9 +606,13 @@ impl Store {
 
     pub fn capability_bindings(&self) -> Result<Vec<CapabilityBinding>> {
         let mut query = self.db.prepare(
-            "SELECT capability,agent_instance_id FROM capability_bindings ORDER BY
-             CASE capability WHEN 'designer' THEN 0 WHEN 'coder' THEN 1
-                  WHEN 'tester' THEN 2 ELSE 3 END",
+            "SELECT capability,agent_instance_id FROM (
+                SELECT capability,agent_instance_id FROM capability_bindings
+                UNION ALL
+                SELECT key AS capability,agent_instance_id FROM custom_capabilities
+             )
+             ORDER BY CASE capability WHEN 'designer' THEN 0 WHEN 'coder' THEN 1
+                                      WHEN 'tester' THEN 2 WHEN 'reviewer' THEN 3 ELSE 4 END,capability",
         )?;
         Ok(query
             .query_map([], |row| {
@@ -573,15 +630,10 @@ impl Store {
                 "unknown capability: {capability}"
             )));
         }
-        let instance = self.agent_instance(agent_instance_id)?;
-        if !instance.enabled || !instance.provider_kind.supported() {
-            return Err(Error::Preflight(
-                "capability requires an enabled supported agent instance".into(),
-            ));
-        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        capabilities::require_capability_agent(&tx, agent_instance_id)?;
         tx.execute(
             "INSERT INTO capability_bindings(capability,agent_instance_id,updated_at)
              VALUES(?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -801,6 +853,8 @@ fn workspace_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecord> {
         common_dir: r.get(6)?,
         state: r.get(7)?,
         revision: r.get(8)?,
+        kind: "git_worktree".into(),
+        directory_identity: None,
     })
 }
 fn parse_json(text: String, column: usize) -> rusqlite::Result<Value> {

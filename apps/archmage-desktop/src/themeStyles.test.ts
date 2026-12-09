@@ -23,7 +23,7 @@ describe("application theme styles", () => {
     expect(readCss("management.css")).toMatch(/\.management-hero\s*\{[^}]*background:\s*var\(--hero-gradient\)/s);
     expect(readCss("agents.css")).toMatch(/\.agent-card\s*\{[^}]*background:\s*var\(--panel-gradient\)/s);
     expect(readCss("capabilities.css")).toMatch(/\.capability-list,\s*\.cap-editor\s*\{[^}]*background:\s*var\(--panel-gradient\)/s);
-    expect(readCss("teams.css")).toMatch(/\.team-config-panel,\s*\.team-canvas-panel\s*\{[^}]*background:\s*var\(--panel-gradient\)/s);
+    expect(readCss("teams.css")).toMatch(/\.team-config-panel\s*\{[^}]*background:\s*var\(--panel-gradient\)/s);
     expect(readCss("newRun.css")).toMatch(/\.run-team-select\s*\{[^}]*background:\s*var\(--input-bg\)/s);
     expect(readCss("runTeam.css")).toMatch(/\.run-team-preview\s*\{[^}]*background:\s*var\(--surface-2\)/s);
   });

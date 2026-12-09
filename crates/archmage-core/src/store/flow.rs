@@ -103,7 +103,9 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE runs SET state='failed',revision=revision+1 WHERE id=?1 AND state='running' AND owner_generation=?2",
+            "UPDATE runs SET state='failed',revision=revision+1 WHERE id=?1 AND state='running' AND owner_generation=?2
+             AND NOT EXISTS(SELECT 1 FROM chat_turns t JOIN control_requests c ON c.run_id=t.run_id
+                 WHERE t.run_id=?1 AND c.kind='cancel' AND c.state='requested')",
             params![run, generation],
         )?;
         if changed != 1 {
@@ -166,7 +168,8 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND state='running' AND owner_generation=?2)", params![run,generation], |row| row.get(0))?;
+        let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND state='running' AND owner_generation=?2
+            AND NOT EXISTS(SELECT 1 FROM control_requests WHERE run_id=?1 AND kind='cancel' AND state='requested'))", params![run,generation], |row| row.get(0))?;
         if !active {
             return Err(Error::Conflict);
         }
@@ -228,10 +231,35 @@ impl Store {
         complete: bool,
         blocked: bool,
     ) -> Result<()> {
+        self.persist_flow_delivery(
+            delivery_id,
+            generation,
+            attempt_id,
+            result_artifact_id,
+            changeset_artifact_id,
+            output,
+            thread_id,
+            Some((next, complete, blocked)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn persist_flow_delivery(
+        &mut self,
+        delivery_id: &str,
+        generation: i64,
+        attempt_id: &str,
+        result_artifact_id: &str,
+        changeset_artifact_id: Option<&str>,
+        output: &Value,
+        thread_id: &str,
+        fixed_route: Option<(&[String], bool, bool)>,
+    ) -> Result<()> {
+        let (next, complete, blocked) = fixed_route.unwrap_or((&[], false, false));
         if thread_id.trim().is_empty()
             || (complete && blocked)
             || ((complete || blocked) && !next.is_empty())
-            || (!complete && !blocked && next.is_empty())
+            || (fixed_route.is_some() && !complete && !blocked && next.is_empty())
         {
             return Err(Error::Preflight("invalid flow routing decision".into()));
         }
@@ -243,7 +271,8 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (run,target): (String,String) = tx.query_row(
-            "SELECT d.run_id,d.target_key FROM flow_deliveries d JOIN runs r ON r.id=d.run_id WHERE d.id=?1 AND d.state='running' AND d.attempt_id=?3 AND r.state='running' AND r.owner_generation=?2",
+            "SELECT d.run_id,d.target_key FROM flow_deliveries d JOIN runs r ON r.id=d.run_id WHERE d.id=?1 AND d.state='running' AND d.attempt_id=?3 AND r.state='running' AND r.owner_generation=?2
+             AND NOT EXISTS(SELECT 1 FROM control_requests c WHERE c.run_id=r.id AND c.kind='cancel' AND c.state='requested')",
             params![delivery_id,generation,attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ).map_err(|_| Error::Conflict)?;
         let (node,attempt_revision): (String,i64) = tx.query_row(
@@ -275,9 +304,9 @@ impl Store {
             "UPDATE node_runs SET state=?2,revision=revision+1 WHERE id=?1 AND state='running'",
             params![node, terminal_state],
         )?;
-        let routing = json!({"decision":if complete {"complete"} else if blocked {"blocked"} else {"continue"},"next":next});
+        let routing = fixed_route.map(|_| json!({"decision":if complete {"complete"} else if blocked {"blocked"} else {"continue"},"next":next}));
         let delivery_state = if blocked { "blocked" } else { "completed" };
-        tx.execute("UPDATE flow_deliveries SET state=?4,attempt_id=?2,routing_json=?3 WHERE id=?1 AND state='running'", params![delivery_id,attempt_id,routing.to_string(),delivery_state])?;
+        tx.execute("UPDATE flow_deliveries SET state=?4,attempt_id=?2,routing_json=COALESCE(?3,routing_json) WHERE id=?1 AND state='running'", params![delivery_id,attempt_id,routing.as_ref().map(Value::to_string),delivery_state])?;
         event(
             &tx,
             &run,
@@ -325,7 +354,7 @@ impl Store {
                 None,
                 json!({"outcome":"approved"}),
             )?;
-        } else {
+        } else if fixed_route.is_some() {
             let mut sequence: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(sequence),0) FROM flow_deliveries WHERE run_id=?1",
                 [&run],

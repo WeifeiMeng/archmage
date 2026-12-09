@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { AgentInstance, AgentManagementSnapshot, CapabilityConfiguration, CapabilityManagementSnapshot, TeamGraph } from "./model";
-import { agentMetrics, capabilityMetrics, environmentSummary, teamSummary } from "./managementLayout";
+import type { AgentInstance, AgentManagementSnapshot, TeamGraph } from "./model";
+import { agentMetrics, environmentSummary, teamSummary } from "./managementLayout";
 
 const instance = (id: string, state: AgentInstance["connectionState"], enabled = true, providerKind: AgentInstance["providerKind"] = "codex"): AgentInstance => ({
   id,
@@ -17,18 +17,6 @@ const instance = (id: string, state: AgentInstance["connectionState"], enabled =
   lastVerifiedAt: null,
   lastError: null,
   verificationThreadId: null,
-});
-
-const configuration = (key: CapabilityConfiguration["key"], agentInstanceId: string, skills: number, tools: number): CapabilityConfiguration => ({
-  key,
-  displayName: key,
-  description: "",
-  extraInstructions: "",
-  skills: Array.from({ length: skills }, (_, index) => ({ name: `skill-${index}`, purpose: "test" })),
-  tools: Array.from({ length: tools }, (_, index) => ({ name: `tool-${index}`, purpose: "test" })),
-  agentInstanceId,
-  revision: 1,
-  promptVersion: "v1",
 });
 
 describe("management layout summaries", () => {
@@ -52,16 +40,6 @@ describe("management layout summaries", () => {
       { label: "连接失败", value: 1, tone: "failed" },
       { label: "总实例", value: 5, tone: "default" },
     ]);
-  });
-
-  it("summarizes Capability bindings and guidance", () => {
-    const snapshot: CapabilityManagementSnapshot = {
-      configurations: [configuration("designer", "ready", 2, 1), configuration("coder", "disabled", 1, 2), configuration("tester", "missing", 0, 1), configuration("reviewer", "ready", 2, 0)],
-      instances: [instance("ready", "ready"), instance("disabled", "ready", false)],
-      edges: [],
-    };
-
-    expect(capabilityMetrics(snapshot)).toEqual({ capabilities: 4, bound: 2, skills: 5, tools: 4 });
   });
 
   it("summarizes flow and legacy Team graphs", () => {

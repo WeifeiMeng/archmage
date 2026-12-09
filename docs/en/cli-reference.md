@@ -146,6 +146,10 @@ archmage run \
 
 `run` does not accept a prewritten acceptance command. The Agent behind Tester chooses tests and inspection methods from the goal, repository, and upstream artifacts.
 
+The Git worktree starts at a detached HEAD. To create a branch, pass `--target-branch <branch>` with a new branch name.
+
+Pass `--team <team-id>` to select a Team. Routed Teams use the DeepSeek routing model saved in the desktop settings for the same Archmage data directory.
+
 Execution semantics:
 
 1. Create an isolated Git worktree for the Run.

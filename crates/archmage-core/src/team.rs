@@ -1,4 +1,5 @@
 use crate::{
+    capability::{CAPABILITY_KEYS, is_custom_capability_key},
     error::{Error, Result},
     store::Store,
 };
@@ -6,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
 
 pub const DEFAULT_TEAM_ID: &str = "default";
-pub const CAPABILITIES: [&str; 4] = ["designer", "coder", "tester", "reviewer"];
+pub const CAPABILITIES: [&str; 4] = CAPABILITY_KEYS;
+pub const MAX_ROUTED_TEAM_MEMBERS: usize = 16;
 pub const REQUIRED_EDGES: [(&str, &str); 3] = [
     ("designer", "coder"),
     ("coder", "tester"),
@@ -24,6 +26,7 @@ pub enum TeamMode {
     #[default]
     Legacy,
     Flow,
+    Routed,
 }
 
 impl TeamMode {
@@ -136,9 +139,17 @@ impl TeamGraph {
             .iter()
             .map(|node| node.capability.as_str())
             .collect();
-        if !(2..=CAPABILITIES.len()).contains(&self.nodes.len())
+        let routed = self.mode == TeamMode::Routed;
+        let member_count = if routed {
+            1..=MAX_ROUTED_TEAM_MEMBERS
+        } else {
+            2..=CAPABILITIES.len()
+        };
+        if !member_count.contains(&self.nodes.len())
             || keys.len() != self.nodes.len()
-            || !keys.iter().all(|key| CAPABILITIES.contains(key))
+            || !keys
+                .iter()
+                .all(|key| CAPABILITIES.contains(key) || (routed && is_custom_capability_key(key)))
             || self
                 .nodes
                 .iter()
@@ -147,6 +158,14 @@ impl TeamGraph {
             return Err(Error::Preflight(
                 "team nodes or positions are invalid".into(),
             ));
+        }
+        if routed {
+            if !self.edges.is_empty() || self.entry.is_some() || self.terminal.is_some() {
+                return Err(Error::Preflight(
+                    "routed teams cannot define edges, entry, or terminal".into(),
+                ));
+            }
+            return Ok(());
         }
         let edges: BTreeSet<_> = self
             .edges

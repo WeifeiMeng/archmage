@@ -2,14 +2,20 @@ mod agent_install;
 
 use archmage_core::{
     agent::{AgentInstanceInput, AgentManagementSnapshot},
-    capability::{CapabilityConfigurationInput, CapabilityManagementSnapshot},
+    capability::{
+        CapabilityConfiguration, CapabilityConfigurationInput, CapabilityManagementSnapshot,
+        CustomCapabilityInput, WorkspaceAccess,
+    },
     config::Config,
     event::Event,
     provider::codex,
-    runtime::{RunRequest, RunSnapshot, RunSummary, Runtime},
+    runtime::{
+        ChatAttemptResult, ChatFolder, ChatSubmitResult, ChatSummary, ChatTurnRequest,
+        PreparedChatRun, Project, RunRequest, RunSnapshot, RunSummary, Runtime,
+    },
     team::{Team, TeamGraph},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -20,6 +26,66 @@ use tauri::{Emitter, Manager, State};
 struct AppState {
     runtime: Runtime,
     active_runs: Arc<Mutex<HashSet<String>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchmageLlmInput {
+    endpoint: String,
+    model: String,
+    api_key: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchmageLlmView {
+    endpoint: String,
+    model: String,
+    has_api_key: bool,
+    verified_at: Option<u64>,
+}
+
+#[tauri::command]
+fn archmage_llm_get(state: State<'_, AppState>) -> Result<Option<ArchmageLlmView>, String> {
+    let settings = state.runtime.routing_model_settings();
+    let current = settings.current().map_err(|error| error.to_string())?;
+    Ok(current.map(|config| ArchmageLlmView {
+        has_api_key: settings.validate(&config).is_ok(),
+        verified_at: config.verified_at,
+        endpoint: config.base_url,
+        model: config.model,
+    }))
+}
+
+#[tauri::command]
+fn archmage_llm_save(
+    state: State<'_, AppState>,
+    input: ArchmageLlmInput,
+) -> Result<ArchmageLlmView, String> {
+    let config = state
+        .runtime
+        .routing_model_settings()
+        .save_verified(&input.endpoint, &input.model, input.api_key.as_deref())
+        .map_err(|error| error.to_string())?;
+    Ok(ArchmageLlmView {
+        endpoint: config.base_url,
+        model: config.model,
+        has_api_key: true,
+        verified_at: config.verified_at,
+    })
+}
+
+#[tauri::command]
+async fn archmage_llm_test(
+    state: State<'_, AppState>,
+    input: ArchmageLlmInput,
+) -> Result<(), String> {
+    state
+        .runtime
+        .routing_model_settings()
+        .test_connection(&input.endpoint, &input.model, input.api_key.as_deref())
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Clone, Serialize)]
@@ -135,14 +201,27 @@ fn get_capability_management(
 }
 
 #[tauri::command]
+fn create_capability(
+    state: State<'_, AppState>,
+    input: CustomCapabilityInput,
+) -> Result<CapabilityConfiguration, String> {
+    state
+        .runtime
+        .capability_service()
+        .create(&input)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn save_capability_configuration(
     state: State<'_, AppState>,
     input: CapabilityConfigurationInput,
+    workspace_access: Option<WorkspaceAccess>,
 ) -> Result<CapabilityManagementSnapshot, String> {
     state
         .runtime
         .capability_service()
-        .save(&input)
+        .save_with_workspace_access(&input, workspace_access)
         .map_err(|error| error.to_string())
 }
 
@@ -190,34 +269,121 @@ async fn start_run(
         .start_run(&request)
         .await
         .map_err(|error| error.to_string())?;
+    queue_run(app, &state, run_id.clone(), None);
+    Ok(run_id)
+}
+
+#[tauri::command]
+fn inspect_chat_folder(state: State<'_, AppState>, folder: PathBuf) -> Result<ChatFolder, String> {
+    state
+        .runtime
+        .inspect_chat_folder(&folder)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_chats(state: State<'_, AppState>) -> Result<Vec<ChatSummary>, String> {
+    state
+        .runtime
+        .list_chats()
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_projects(state: State<'_, AppState>) -> Result<Vec<Project>, String> {
+    state
+        .runtime
+        .list_projects()
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn create_project(
+    state: State<'_, AppState>,
+    name: String,
+    folder: PathBuf,
+) -> Result<Project, String> {
+    state
+        .runtime
+        .create_project(&name, &folder)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn assign_chat_project(
+    state: State<'_, AppState>,
+    chat_id: String,
+    project_id: String,
+) -> Result<(), String> {
+    state
+        .runtime
+        .assign_chat_project(&chat_id, &project_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn submit_chat_turn(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    request: ChatTurnRequest,
+) -> Result<ChatSubmitResult, String> {
+    let submission = state
+        .runtime
+        .submit_chat_turn(request)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(prepared) = submission.prepared {
+        queue_run(app, &state, prepared.run_id.clone(), Some(prepared));
+    }
+    Ok(submission.result)
+}
+
+#[tauri::command]
+fn list_run_attempt_results(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<Vec<ChatAttemptResult>, String> {
+    state
+        .runtime
+        .list_run_attempt_results(&run_id)
+        .map_err(|error| error.to_string())
+}
+
+fn queue_run(
+    app: tauri::AppHandle,
+    state: &AppState,
+    run_id: String,
+    prepared: Option<PreparedChatRun>,
+) {
     state.active_runs.lock().unwrap().insert(run_id.clone());
     let runtime = state.runtime.clone();
     let active_runs = state.active_runs.clone();
-    let task_run_id = run_id.clone();
-    app.emit(
+    let _ = app.emit(
         "run-event",
         RunEventSignal {
             run_id: run_id.clone(),
             event_sequence: 0,
         },
-    )
-    .map_err(|error| error.to_string())?;
+    );
     tauri::async_runtime::spawn(async move {
-        let _ = runtime.run_to_terminal(&task_run_id).await;
-        active_runs.lock().unwrap().remove(&task_run_id);
+        if let Some(prepared) = prepared {
+            let _ = runtime.run_chat_to_terminal(prepared).await;
+        } else {
+            let _ = runtime.run_to_terminal(&run_id).await;
+        }
+        active_runs.lock().unwrap().remove(&run_id);
         let sequence = runtime
-            .snapshot(&task_run_id)
+            .snapshot(&run_id)
             .map(|snapshot| snapshot.last_event_sequence)
             .unwrap_or_default();
         let _ = app.emit(
             "run-event",
             RunEventSignal {
-                run_id: task_run_id,
+                run_id,
                 event_sequence: sequence,
             },
         );
     });
-    Ok(run_id)
 }
 
 #[tauri::command]
@@ -298,14 +464,27 @@ pub fn run() {
             let root = std::env::var_os("ARCHMAGE_HOME").map(PathBuf::from);
             let runtime = Runtime::open(Config::resolve(root.as_deref(), None)?)?;
             runtime.reconcile_interrupted()?;
-            app.manage(AppState {
+            let recovered = runtime.recover_chat_runs()?;
+            let state = AppState {
                 runtime,
                 active_runs: Arc::new(Mutex::new(HashSet::new())),
-            });
+            };
+            for prepared in recovered {
+                queue_run(
+                    app.handle().clone(),
+                    &state,
+                    prepared.run_id.clone(),
+                    Some(prepared),
+                );
+            }
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             doctor,
+            archmage_llm_get,
+            archmage_llm_save,
+            archmage_llm_test,
             list_agent_install_guidance,
             get_agent_management,
             save_agent_instance,
@@ -314,11 +493,19 @@ pub fn run() {
             delete_agent_instance,
             bind_capability,
             get_capability_management,
+            create_capability,
             save_capability_configuration,
             list_teams,
             create_team,
             save_team,
             start_run,
+            inspect_chat_folder,
+            list_chats,
+            list_projects,
+            create_project,
+            assign_chat_project,
+            submit_chat_turn,
+            list_run_attempt_results,
             list_runs,
             active_run_ids,
             get_run_snapshot,

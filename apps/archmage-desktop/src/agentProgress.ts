@@ -13,7 +13,7 @@ export type AgentProgress = {
 
 const kinds = new Set<AgentProgressKind>(["message", "plan", "tool", "notice", "usage", "status"]);
 
-function progressFromEvent(event: RunEvent): AgentProgress | null {
+export function progressFromEvent(event: RunEvent): AgentProgress | null {
   if (event.event_type !== "agent.progress") return null;
   const { kind, label, status, text, metadata } = event.payload;
   if (typeof kind !== "string" || !kinds.has(kind as AgentProgressKind) || typeof label !== "string") return null;
@@ -35,8 +35,8 @@ function progressFromEvent(event: RunEvent): AgentProgress | null {
   };
 }
 
-export function progressForNode(events: RunEvent[], nodeId: string): AgentProgress[] {
-  const latestAttempt = events
+export function progressForNode(events: RunEvent[], nodeId: string, attemptId?: string): AgentProgress[] {
+  const latestAttempt = attemptId ?? events
     .filter((event) => event.node_id === nodeId && event.attempt_id)
     .reduce<RunEvent | null>((latest, event) => !latest || event.sequence > latest.sequence ? event : latest, null)
     ?.attempt_id;

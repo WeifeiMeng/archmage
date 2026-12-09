@@ -1,4 +1,4 @@
-import { isSupportedProvider, type AgentManagementSnapshot, type CapabilityManagementSnapshot, type TeamGraph } from "./model";
+import { isSupportedProvider, teamModeLabel, type AgentManagementSnapshot, type TeamGraph } from "./model";
 import type { PageMetricTone } from "./ManagementHero";
 
 export type EnvironmentState = "checking" | "ready" | "failed" | "preview";
@@ -26,23 +26,10 @@ export function agentMetrics(snapshot: AgentManagementSnapshot): PageMetricData[
   ];
 }
 
-export function capabilityMetrics(snapshot: CapabilityManagementSnapshot) {
-  const bound = snapshot.configurations.filter((configuration) => {
-    const instance = snapshot.instances.find((item) => item.id === configuration.agentInstanceId);
-    return !!instance?.enabled && isSupportedProvider(instance.providerKind);
-  }).length;
-  return {
-    capabilities: snapshot.configurations.length,
-    bound,
-    skills: snapshot.configurations.reduce((total, item) => total + item.skills.length, 0),
-    tools: snapshot.configurations.reduce((total, item) => total + item.tools.length, 0),
-  };
-}
-
 export function teamSummary(graph: TeamGraph) {
   return {
     capabilities: graph.nodes.length,
     routes: graph.edges.length,
-    modeLabel: graph.mode === "flow" ? "消息流" : "历史咨询",
+    modeLabel: teamModeLabel(graph.mode),
   };
 }

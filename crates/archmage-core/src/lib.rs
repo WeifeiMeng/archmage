@@ -11,6 +11,7 @@ pub mod error;
 pub mod event;
 pub mod process;
 pub mod provider;
+pub mod routing;
 pub mod runtime;
 pub mod store;
 pub mod team;

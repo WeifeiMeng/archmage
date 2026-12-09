@@ -1,9 +1,146 @@
 use archmage_core::{
     agent::{AgentInstanceInput, AgentService, ConnectionState, ProviderKind},
-    capability::{CapabilityConfigurationInput, CapabilityGuidance, CapabilityService},
+    capability::{
+        CapabilityConfigurationInput, CapabilityGuidance, CapabilityIcon, CapabilityService,
+        CustomCapabilityInput, WorkspaceAccess,
+    },
     config::Config,
     store::Store,
+    team::{TeamGraph, TeamMode, TeamNode},
 };
+
+#[test]
+fn custom_capability_creation_persists_the_key_and_blank_configuration() {
+    let (temp, _store) = fixture_store();
+    let service = CapabilityService::new(temp.path().to_owned());
+    let input: CustomCapabilityInput = serde_json::from_value(serde_json::json!({
+        "displayName": "  Researcher  ",
+        "description": "Gather evidence",
+        "agentInstanceId": "codex-default"
+    }))
+    .unwrap();
+    assert!(
+        service
+            .create(&CustomCapabilityInput {
+                description: "  ".into(),
+                ..input.clone()
+            })
+            .is_err()
+    );
+    let created = service.create(&input).unwrap();
+    assert!(created.key.starts_with("custom-"));
+    assert_eq!(created.display_name, "Researcher");
+    assert_eq!(created.description, "Gather evidence");
+    assert_eq!(created.revision, 0);
+    assert_eq!(created.workspace_access, Some(WorkspaceAccess::ReadOnly));
+    assert!(created.extra_instructions.is_empty());
+    assert!(created.skills.is_empty());
+    assert!(created.tools.is_empty());
+    let persisted = service.snapshot().unwrap().configurations;
+    assert_eq!(persisted.len(), 5);
+    assert_eq!(persisted[0].workspace_access, None);
+    assert_eq!(persisted[4], created);
+
+    let mut store = Store::open(&temp.path().join("archmage.db")).unwrap();
+    let mut graph = TeamGraph::builtin();
+    graph.mode = TeamMode::Routed;
+    graph.edges.clear();
+    graph.nodes.push(TeamNode {
+        capability: created.key.clone(),
+        x: 100,
+        y: 300,
+    });
+    let saved = store.create_team("Research team", &graph).unwrap();
+    assert_eq!(store.team(&saved.id).unwrap().graph, graph);
+    let flow = serde_json::json!({
+        "nodes": [
+            {"capability": "coder", "x": 0, "y": 0},
+            {"capability": created.key, "x": 1, "y": 1}
+        ],
+        "edges": [{"from": "coder", "to": created.key}],
+        "mode": "flow",
+        "entry": "coder",
+        "terminal": created.key
+    });
+    let flow_graph = serde_json::from_value(flow).unwrap();
+    assert!(store.create_team("Fixed team", &flow_graph).is_err());
+}
+
+#[test]
+fn custom_capability_edit_preserves_the_binding_and_checks_revision() {
+    let (temp, mut store) = fixture_store();
+    let mut agent = AgentInstanceInput {
+        id: "custom-agent".into(),
+        provider_kind: ProviderKind::Codex,
+        display_name: "Research Agent".into(),
+        executable_path: None,
+        provider_route: None,
+        model: None,
+        agent_name: None,
+        provider_config: serde_json::json!({}),
+        enabled: false,
+    };
+    store.save_agent_instance(&agent).unwrap();
+    let service = CapabilityService::new(temp.path().to_owned());
+    let input = CustomCapabilityInput {
+        display_name: "Researcher".into(),
+        description: "Gather and verify evidence".into(),
+        icon: Some(CapabilityIcon::Search),
+        agent_instance_id: agent.id.clone(),
+        workspace_access: WorkspaceAccess::ReadOnly,
+    };
+    assert!(service.create(&input).is_err());
+    agent.enabled = true;
+    store.save_agent_instance(&agent).unwrap();
+    let created = service.create(&input).unwrap();
+    assert!(store.capability_bindings().unwrap().iter().any(|binding| {
+        binding.capability == created.key && binding.agent_instance_id == agent.id
+    }));
+    agent.enabled = false;
+    assert!(store.save_agent_instance(&agent).is_err());
+    assert!(store.delete_agent_instance(&agent.id).is_err());
+
+    let edit = CapabilityConfigurationInput {
+        key: created.key.clone(),
+        display_name: "Research Lead".into(),
+        icon: None,
+        description: "Gather and verify evidence".into(),
+        extra_instructions: "Keep source links".into(),
+        skills: Vec::new(),
+        tools: Vec::new(),
+        agent_instance_id: agent.id,
+        revision: created.revision,
+    };
+    let saved = service
+        .save_with_workspace_access(&edit, Some(WorkspaceAccess::WorkspaceWrite))
+        .unwrap()
+        .configurations
+        .into_iter()
+        .find(|configuration| configuration.key == created.key)
+        .unwrap();
+    assert_eq!(
+        saved.workspace_access,
+        Some(WorkspaceAccess::WorkspaceWrite)
+    );
+    assert_eq!(saved.extra_instructions, edit.extra_instructions);
+    assert_eq!(saved.icon, CapabilityIcon::Search);
+    assert_eq!(saved.revision, 1);
+    assert!(service.save(&edit).is_err());
+    let still_writable = service
+        .save(&CapabilityConfigurationInput {
+            revision: saved.revision,
+            ..edit
+        })
+        .unwrap()
+        .configurations
+        .into_iter()
+        .find(|configuration| configuration.key == created.key)
+        .unwrap();
+    assert_eq!(
+        still_writable.workspace_access,
+        Some(WorkspaceAccess::WorkspaceWrite)
+    );
+}
 
 #[test]
 fn qoder_instances_are_supported_and_persist_explicit_configuration() {
@@ -38,15 +175,19 @@ fn qoder_instances_are_supported_and_persist_explicit_configuration() {
 #[test]
 fn capability_config_is_seeded_and_saved_with_revision_guard() {
     let (_temp, mut store) = fixture_store();
-    assert_eq!(store.schema_version().unwrap(), 18);
     let configs = store.capability_configurations().unwrap();
     assert_eq!(configs.len(), 4);
     assert_eq!(configs[0].key, "designer");
     assert_eq!(configs[0].agent_instance_id, "codex-default");
+    assert_eq!(
+        serde_json::to_value(&configs[0]).unwrap()["icon"],
+        "default"
+    );
 
     let input = CapabilityConfigurationInput {
         key: "designer".into(),
         display_name: "Product Designer".into(),
+        icon: Some(CapabilityIcon::Compass),
         description: "Plan the change".into(),
         extra_instructions: "  Prefer concise designs\n".into(),
         skills: vec![CapabilityGuidance {
@@ -63,6 +204,7 @@ fn capability_config_is_seeded_and_saved_with_revision_guard() {
     store.save_capability_configuration(&input).unwrap();
     let saved = &store.capability_configurations().unwrap()[0];
     assert_eq!(saved.display_name, "Product Designer");
+    assert_eq!(saved.icon, CapabilityIcon::Compass);
     assert_eq!(saved.extra_instructions, "  Prefer concise designs\n");
     assert_eq!(saved.skills, input.skills);
     assert_eq!(saved.tools, input.tools);
@@ -72,9 +214,28 @@ fn capability_config_is_seeded_and_saved_with_revision_guard() {
         store
             .save_capability_configuration(&CapabilityConfigurationInput {
                 key: "unknown".into(),
-                ..input
+                ..input.clone()
             })
             .is_err()
+    );
+    let mut legacy_input = serde_json::to_value(&input).unwrap();
+    legacy_input.as_object_mut().unwrap().remove("icon");
+    legacy_input["revision"] = saved.revision.into();
+    let legacy_input: CapabilityConfigurationInput = serde_json::from_value(legacy_input).unwrap();
+    store.save_capability_configuration(&legacy_input).unwrap();
+    assert_eq!(
+        store.capability_configurations().unwrap()[0].icon,
+        CapabilityIcon::Compass
+    );
+    let reset = CapabilityConfigurationInput {
+        icon: Some(CapabilityIcon::Default),
+        revision: saved.revision + 1,
+        ..input
+    };
+    store.save_capability_configuration(&reset).unwrap();
+    assert_eq!(
+        store.capability_configurations().unwrap()[0].icon,
+        CapabilityIcon::Default
     );
 }
 
@@ -100,6 +261,7 @@ fn capability_configuration_can_bind_to_deepseek_harness() {
         .save_capability_configuration(&CapabilityConfigurationInput {
             key: current.key,
             display_name: current.display_name,
+            icon: None,
             description: current.description,
             extra_instructions: current.extra_instructions,
             skills: current.skills,
@@ -122,6 +284,7 @@ fn capability_guidance_rejects_duplicate_names_and_blank_purposes() {
     let mut input = CapabilityConfigurationInput {
         key: current.key,
         display_name: current.display_name,
+        icon: None,
         description: current.description,
         extra_instructions: String::new(),
         skills: vec![
@@ -194,11 +357,11 @@ fn schema_eight_upgrade_keeps_existing_agent_bindings() {
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch(
-            "DROP TABLE flow_deliveries; DROP TABLE consultation_processes; DROP TABLE revision_feedback; DROP TABLE consultations; DROP TABLE teams; DROP TABLE capability_configurations; DELETE FROM schema_migrations WHERE version IN (9,10,11,12,13,14,15,16,17,18);",
+            "DROP TABLE chat_turns; DROP TABLE chats; DROP TABLE projects; DROP TABLE flow_deliveries; DROP TABLE consultation_processes; DROP TABLE revision_feedback; DROP TABLE consultations; DROP TABLE teams; DROP TABLE capability_configurations; DROP TABLE custom_capabilities; DELETE FROM schema_migrations WHERE version >= 9;",
         )
         .unwrap();
     let upgraded = Store::open(&path).unwrap();
-    assert_eq!(upgraded.schema_version().unwrap(), 18);
+    assert_eq!(upgraded.schema_version().unwrap(), 22);
     assert_eq!(upgraded.capability_configurations().unwrap().len(), 4);
     assert_eq!(
         upgraded.capability_bindings().unwrap()[0].agent_instance_id,

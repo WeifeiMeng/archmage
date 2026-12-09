@@ -18,10 +18,10 @@ fn setup() -> (tempfile::TempDir, Store, String, String) {
 #[test]
 fn migration_and_pragmas_survive_reopen() {
     let (dir, store, run, _) = setup();
-    assert_eq!(store.schema_version().unwrap(), 18);
+    assert_eq!(store.schema_version().unwrap(), 22);
     drop(store);
     let store = Store::open(&dir.path().join("state.db")).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 18);
+    assert_eq!(store.schema_version().unwrap(), 22);
     assert_eq!(store.run(&run).unwrap().state, "running");
     let db = rusqlite::Connection::open(dir.path().join("state.db")).unwrap();
     assert_eq!(
@@ -29,6 +29,34 @@ fn migration_and_pragmas_survive_reopen() {
             .unwrap(),
         "wal"
     );
+}
+
+#[test]
+fn schema_twenty_one_upgrade_preserves_builtin_capability_settings() {
+    let (dir, store, _, _) = setup();
+    drop(store);
+    let path = dir.path().join("state.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP TABLE custom_capabilities;
+         DELETE FROM schema_migrations WHERE version=22;
+         UPDATE capability_configurations SET display_name='My Designer',icon='compass',revision=3
+         WHERE key='designer';",
+    )
+    .unwrap();
+    drop(db);
+
+    let upgraded = Store::open(&path).unwrap();
+    assert_eq!(upgraded.schema_version().unwrap(), 22);
+    let configurations = upgraded.capability_configurations().unwrap();
+    assert_eq!(configurations.len(), 4);
+    assert_eq!(configurations[0].display_name, "My Designer");
+    assert_eq!(
+        configurations[0].icon,
+        archmage_core::capability::CapabilityIcon::Compass
+    );
+    assert_eq!(configurations[0].revision, 3);
+    assert_eq!(configurations[0].workspace_access, None);
 }
 
 #[test]
@@ -65,7 +93,7 @@ fn schema_sixteen_upgrades_to_qoder_without_losing_bindings() {
     drop(conn);
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 18);
+    assert_eq!(store.schema_version().unwrap(), 22);
     assert_eq!(store.capability_bindings().unwrap().len(), 4);
     assert!(
         store
@@ -85,11 +113,11 @@ fn schema_thirteen_upgrades_without_losing_runs() {
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch(
-            "DROP TABLE flow_deliveries; DELETE FROM schema_migrations WHERE version IN (14,15,16,17,18);",
+            "ALTER TABLE capability_configurations DROP COLUMN icon; DROP TABLE chat_turns; DROP TABLE chats; DROP TABLE projects; DROP TABLE flow_deliveries; DROP TABLE custom_capabilities; DELETE FROM schema_migrations WHERE version >= 14;",
         )
         .unwrap();
     let reopened = Store::open(&path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 18);
+    assert_eq!(reopened.schema_version().unwrap(), 22);
     assert_eq!(reopened.run(&run).unwrap().state, "running");
     assert!(reopened.flow_deliveries(&run).unwrap().is_empty());
 }
@@ -101,7 +129,7 @@ fn schema_fourteen_upgrades_flow_delivery_states() {
     let path = dir.path().join("state.db");
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP TABLE flow_deliveries; DELETE FROM schema_migrations WHERE version IN (14,15,16,17,18);",
+        "ALTER TABLE capability_configurations DROP COLUMN icon; DROP TABLE chat_turns; DROP TABLE chats; DROP TABLE projects; DROP TABLE flow_deliveries; DROP TABLE custom_capabilities; DELETE FROM schema_migrations WHERE version >= 14;",
     )
     .unwrap();
     db.execute_batch(include_str!("../migrations/0014_flow_deliveries.sql"))
@@ -109,7 +137,7 @@ fn schema_fourteen_upgrades_flow_delivery_states() {
     db.execute("INSERT INTO flow_deliveries(id,run_id,sequence,target_key,state) VALUES('legacy-delivery',?1,1,'design','queued')", [&run]).unwrap();
     drop(db);
     let reopened = Store::open(&path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 18);
+    assert_eq!(reopened.schema_version().unwrap(), 22);
     assert_eq!(reopened.run(&run).unwrap().state, "running");
     assert_eq!(
         reopened.flow_deliveries(&run).unwrap()[0].id,
@@ -273,7 +301,7 @@ fn schema_eleven_upgrades_to_consultation_provenance() {
     }
     drop(conn);
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 18);
+    assert_eq!(store.schema_version().unwrap(), 22);
     assert!(
         store
             .active_consultation_processes("missing")

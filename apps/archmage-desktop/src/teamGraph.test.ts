@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { consultationEdgeState, createTeamEdge, isTeamDirty, moveTeamNode, shouldConfirmTeamExit, toggleTeamCapability, toggleTeamEdge, teamEdgePath, teamGraphIssue } from "./teamGraph";
-import type { RunSnapshot, Team, TeamGraph } from "./model";
+import { consultationEdgeState, isTeamDirty, MAX_ROUTED_TEAM_MEMBERS, routedTeamGraph, shouldConfirmTeamExit, toggleTeamCapability, toggleTeamEdge, teamGraphIssue } from "./teamGraph";
+import type { CustomCapabilityKey, RunSnapshot, Team, TeamGraph } from "./model";
 
 const graph: TeamGraph = {
   nodes: (["designer", "coder", "tester", "reviewer"] as const).map((capability, index) => ({ capability, x: 100 + index * 200, y: 120 })),
@@ -27,12 +27,6 @@ describe("team graph editor", () => {
     const removed = toggleTeamCapability(cycle, "coder");
     expect(removed.edges).toEqual([]);
     expect(removed.entry).toBeNull();
-    expect(teamEdgePath(cycle, { from: "coder", to: "reviewer" })).not.toBe(teamEdgePath(cycle, { from: "reviewer", to: "coder" }));
-  });
-  it("drawing the same edge twice keeps the existing edge", () => {
-    const flow = { ...graph, mode: "flow" as const };
-    const edge = { from: "coder" as const, to: "tester" as const };
-    expect(createTeamEdge(flow, edge).edges).toEqual(flow.edges);
   });
   it("allows changing any selected forward relationship", () => {
     const withoutSpineEdge = toggleTeamEdge(graph, { from: "designer", to: "coder" });
@@ -41,14 +35,23 @@ describe("team graph editor", () => {
     expect(toggleTeamEdge(graph, { from: "reviewer", to: "coder" })).toBe(graph);
   });
 
-  it("clamps dragged nodes and warns before leaving dirty edits", () => {
-    const moved = moveTeamNode(graph, "designer", -10, 800);
-    expect(moved.nodes[0]).toMatchObject({ x: 0, y: 240 });
+  it("treats a conversion as an unsaved edit", () => {
+    const routed = routedTeamGraph(graph.nodes);
     const saved: Team = { id: "default", name: "Default", revision: 1, graph };
-    expect(isTeamDirty(saved, "Default", moved)).toBe(true);
+    expect(isTeamDirty(saved, "Default", routed)).toBe(true);
     expect(shouldConfirmTeamExit("teams", "runs", true)).toBe(true);
     expect(shouldConfirmTeamExit("teams", "settings", true)).toBe(true);
     expect(shouldConfirmTeamExit("teams", "teams", true)).toBe(false);
+  });
+
+  it("lets a routed team use all 16 member slots and blocks adding a 17th", () => {
+    const members = Array.from({ length: MAX_ROUTED_TEAM_MEMBERS }, (_, index): CustomCapabilityKey => `custom-${index}`);
+    const full = members.reduce(toggleTeamCapability, routedTeamGraph());
+    expect(full.nodes.map((node) => node.capability)).toEqual(members);
+    expect(teamGraphIssue(full)).toBeNull();
+    expect(toggleTeamCapability(full, "custom-extra")).toBe(full);
+    expect(toggleTeamCapability(full, members[0]).nodes).toHaveLength(MAX_ROUTED_TEAM_MEMBERS - 1);
+    expect(toggleTeamCapability(graph, members[0])).toBe(graph);
   });
 
   it("does not present old consultation approval as current while producer reruns", () => {

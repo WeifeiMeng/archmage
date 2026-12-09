@@ -3,7 +3,8 @@ use archmage_core::{
     store::AttemptOutcome,
     store::Store,
     workspace::{
-        ProvisionState, inspect_repository, provision, publish_changeset, reconcile, snapshot,
+        ExecutionWorkspace, ProvisionState, directory_identity, inspect_repository,
+        inspect_selection, provision, publish_changeset, reconcile, snapshot,
     },
 };
 use std::{fs, path::Path, process::Command};
@@ -15,6 +16,16 @@ fn git(cwd: &Path, args: &[&str]) {
         .status()
         .unwrap();
     assert!(status.success(), "git {args:?} failed");
+}
+
+fn git_text(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 fn repo() -> tempfile::TempDir {
@@ -29,6 +40,94 @@ fn repo() -> tempfile::TempDir {
     git(dir.path(), &["add", "tracked.txt"]);
     git(dir.path(), &["commit", "-qm", "base"]);
     dir
+}
+
+#[test]
+fn directory_picker_isolates_only_committed_repository_roots() {
+    let source = repo();
+    let nested = source.path().join("scripts");
+    fs::create_dir(&nested).unwrap();
+    let ordinary = tempfile::tempdir().unwrap();
+
+    assert!(inspect_selection(source.path()).unwrap().git.is_some());
+    let selection = inspect_selection(&nested).unwrap();
+    assert_eq!(selection.source, nested.canonicalize().unwrap());
+    assert!(selection.git.is_none());
+    assert!(inspect_selection(ordinary.path()).unwrap().git.is_none());
+
+    git(ordinary.path(), &["init", "-q"]);
+    assert!(inspect_selection(ordinary.path()).unwrap().git.is_none());
+}
+
+#[test]
+fn folder_records_changes_and_refuses_a_replacement_directory() {
+    use archmage_core::store::WorkspaceRecord;
+    let parent = tempfile::tempdir().unwrap();
+    let folder = parent.path().canonicalize().unwrap().join("script folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("changed"), "before").unwrap();
+    fs::write(folder.join("deleted"), "delete me").unwrap();
+    let record = WorkspaceRecord {
+        id: "workspace".into(),
+        run_id: "run".into(),
+        kind: "folder".into(),
+        directory_identity: Some(directory_identity(&folder).unwrap()),
+        source_root: folder.to_str().unwrap().into(),
+        path: folder.to_str().unwrap().into(),
+        branch: String::new(),
+        baseline: String::new(),
+        common_dir: String::new(),
+        state: "ready".into(),
+        revision: 0,
+    };
+    let workspace = ExecutionWorkspace::open(&record).unwrap();
+    let before = workspace.snapshot().unwrap();
+    assert_eq!(workspace.root(), folder);
+    assert_eq!(before, workspace.snapshot().unwrap());
+
+    fs::write(folder.join("added"), "new").unwrap();
+    fs::write(folder.join("changed"), "after").unwrap();
+    fs::remove_file(folder.join("deleted")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(parent.path(), folder.join("outside-link")).unwrap();
+    let after = workspace.snapshot().unwrap();
+
+    assert_ne!(before["id"], after["id"]);
+    assert_eq!(after["entries"][0]["path"], "added");
+    assert_eq!(after["entries"][1]["path"], "changed");
+    #[cfg(unix)]
+    {
+        assert_eq!(after["entries"][2]["kind"], "symlink");
+        assert_eq!(after["entries"].as_array().unwrap().len(), 3);
+    }
+
+    fs::rename(&folder, parent.path().join("original")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    assert!(ExecutionWorkspace::open(&record).is_err());
+}
+
+#[test]
+fn chat_git_workspace_rejects_a_different_branch_at_the_same_commit() {
+    let source = repo();
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&data.path().join("state.db")).unwrap();
+    let run = store.create_run("isolate", &["design"]).unwrap();
+    let workspace = provision(
+        &mut store,
+        &run,
+        source.path(),
+        &data.path().join("runs"),
+        None,
+    )
+    .unwrap();
+    let mut record = store.workspace_for_run(&run).unwrap();
+    record.directory_identity = Some(directory_identity(&workspace.path).unwrap());
+    assert!(ExecutionWorkspace::open(&record).is_ok());
+
+    git(&workspace.path, &["switch", "-qc", "external-branch"]);
+    assert!(ExecutionWorkspace::open(&record).is_err());
+    record.directory_identity = None;
+    assert!(ExecutionWorkspace::open(&record).is_ok());
 }
 
 #[test]
@@ -81,13 +180,14 @@ fn provisions_two_runs_with_paths_containing_spaces() {
     let mut store = Store::open(&data.join("state.db")).unwrap();
     let first = store.create_run("one", &["design"]).unwrap();
     let second = store.create_run("two", &["design"]).unwrap();
+    let branches_before = git_text(&source, &["for-each-ref", "refs/heads"]);
 
     let a = provision(
         &mut store,
         &first,
         &source,
         &data.join("run worktrees"),
-        None,
+        Some("  "),
     )
     .unwrap();
     let b = provision(
@@ -100,7 +200,16 @@ fn provisions_two_runs_with_paths_containing_spaces() {
     .unwrap();
 
     assert_ne!(a.path, b.path);
-    assert_ne!(a.branch, b.branch);
+    assert_eq!(
+        git_text(&source, &["for-each-ref", "refs/heads"]),
+        branches_before
+    );
+    for path in [&a.path, &b.path] {
+        assert_eq!(
+            git_text(path, &["rev-parse", "--symbolic-full-name", "HEAD"]),
+            "HEAD"
+        );
+    }
     assert_eq!(a.baseline, b.baseline);
 }
 
@@ -231,35 +340,33 @@ fn reconcile_completes_an_exact_partial_provision() {
     let roots = fs::canonicalize(roots).unwrap();
     let inspected = inspect_repository(source.path()).unwrap();
     let mut store = Store::open(&data.path().join("state.db")).unwrap();
-    let run = store.create_run("recover", &["design"]).unwrap();
-    let path = roots.join(&run);
-    let branch = format!("archmage/run-{run}");
-    store
-        .record_workspace_intent(
-            &run,
-            inspected.root.to_str().unwrap(),
-            path.to_str().unwrap(),
-            &branch,
-            &inspected.baseline,
-            inspected.common_dir.to_str().unwrap(),
-        )
-        .unwrap();
-    git(
-        source.path(),
-        &[
-            "worktree",
-            "add",
-            "-b",
-            &branch,
-            path.to_str().unwrap(),
-            &inspected.baseline,
-        ],
-    );
+    for branch in [None, Some("archmage/legacy-run")] {
+        let run = store.create_run("recover", &["design"]).unwrap();
+        let path = roots.join(&run);
+        store
+            .record_workspace_intent(
+                &run,
+                inspected.root.to_str().unwrap(),
+                path.to_str().unwrap(),
+                branch.unwrap_or_default(),
+                &inspected.baseline,
+                inspected.common_dir.to_str().unwrap(),
+            )
+            .unwrap();
+        let mut args = vec!["worktree", "add"];
+        if let Some(branch) = branch {
+            args.extend(["-b", branch]);
+        } else {
+            args.push("--detach");
+        }
+        args.extend([path.to_str().unwrap(), &inspected.baseline]);
+        git(source.path(), &args);
 
-    let recovered = reconcile(&mut store, &run).unwrap();
-
-    assert_eq!(recovered.state, ProvisionState::Ready);
-    assert_eq!(store.run(&run).unwrap().state, "running");
+        let recovered = reconcile(&mut store, &run).unwrap();
+        assert_eq!(recovered.state, ProvisionState::Ready);
+        assert_eq!(recovered.branch, branch.unwrap_or_default());
+        assert_eq!(store.run(&run).unwrap().state, "running");
+    }
 }
 
 #[test]

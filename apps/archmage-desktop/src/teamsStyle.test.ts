@@ -11,7 +11,7 @@ describe("Team selector summary card", () => {
     expect(teamsCss).toMatch(/\.teams-view \.team-hero-selector select:focus-visible\s*\{[^}]*outline:\s*none;/s);
   });
 
-  it("stacks Team settings above the message-flow canvas", () => {
+  it("keeps the member editor in one column", () => {
     expect(teamsCss).toMatch(/\.team-workspace\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\);/s);
     expect(teamsCss).not.toMatch(/\.team-workspace\s*\{[^}]*grid-template-columns:\s*minmax\(350px,/s);
   });

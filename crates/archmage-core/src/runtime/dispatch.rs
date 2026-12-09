@@ -15,13 +15,14 @@ use crate::{
     },
     store::{AttemptOutcome, Store},
     team::TeamMode,
-    workspace::{GitRepository, inspect_repository, publish_changeset, snapshot},
+    workspace::ExecutionWorkspace,
 };
 use serde_json::json;
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 
 impl Runtime {
     pub async fn run_to_terminal(&self, run_id: &str) -> Result<super::RunSnapshot> {
+        let _owner = self.lock_run(run_id)?;
         let result = self.run_to_terminal_inner(run_id).await;
         let cleanup = self.provider_pool.close_run(run_id).await;
         match (result, cleanup) {
@@ -31,23 +32,20 @@ impl Runtime {
         }
     }
 
-    async fn run_to_terminal_inner(&self, run_id: &str) -> Result<super::RunSnapshot> {
-        let _owner =
-            super::control::RunOwnerLock::acquire(&self.config.data_root.join("locks"), run_id)?;
+    pub(super) async fn run_to_terminal_inner(&self, run_id: &str) -> Result<super::RunSnapshot> {
         let mut store = self.store()?;
         let generation = store.claim_run_owner(run_id)?;
         drop(store);
 
-        if self
-            .snapshot(run_id)?
-            .team
-            .as_ref()
-            .is_some_and(|team| team.graph.mode == TeamMode::Flow)
-        {
-            return self.run_flow_to_terminal(run_id, generation).await;
+        match self.snapshot(run_id)?.team.map(|team| team.graph.mode) {
+            Some(TeamMode::Flow) => return self.run_flow_to_terminal(run_id, generation).await,
+            Some(TeamMode::Routed) => return self.run_routed_to_terminal(run_id, generation).await,
+            _ => {}
         }
 
         loop {
+            let current = self.snapshot(run_id)?;
+            self.report_chat_progress(&current, generation).await;
             let current = self.snapshot(run_id)?;
             let terminal = scheduler::terminal_decision(&current.nodes);
             if matches!(
@@ -302,9 +300,12 @@ impl Runtime {
             Error::Preflight(format!("missing frozen Agent binding for {}", kind.key()))
         })?;
         let workspace_record = store.workspace_for_run(run_id)?;
-        let repository = inspect_repository(Path::new(&workspace_record.path))?;
+        let workspace = ExecutionWorkspace::open(&workspace_record)?;
         let artifacts = ArtifactStore::open(&self.config.data_root.join("artifacts"))?;
-        let inputs = context_inputs(kind, &run, store, &artifacts, &repository)?;
+        let mut inputs = context_inputs(kind, &run, store, &workspace)?;
+        if let Some(value) = self.chat_continuation(run_id, store, &artifacts)? {
+            inputs.insert("continuation".into(), ContextRef::WorkflowInput { value });
+        }
         let configuration = run.capability_configurations.get(kind.key());
         let extra_instructions = configuration
             .map(|item| item.extra_instructions.as_str())
@@ -320,8 +321,9 @@ impl Runtime {
         } else {
             resolve_context_with_revision
         };
+        let workspace_instructions = workspace_instructions(&workspace, &workspace_record.branch);
         let role_instructions =
-            team_role_instructions(kind, &run, extra_instructions, &workspace_record.branch);
+            team_role_instructions(kind, &run, extra_instructions, &workspace_instructions);
         let context = resolve(
             kind,
             prompt_version,
@@ -351,6 +353,7 @@ impl Runtime {
             CapabilityKind::Designer | CapabilityKind::Reviewer => Sandbox::ReadOnly,
             CapabilityKind::Coder | CapabilityKind::Tester => Sandbox::WorkspaceWrite,
         };
+        let folder_baseline = workspace.folder_baseline(sandbox == Sandbox::WorkspaceWrite)?;
         let outcome = if matches!(
             binding.provider_kind,
             ProviderKind::DeepseekHarness | ProviderKind::Qoder
@@ -359,7 +362,7 @@ impl Runtime {
                 .map_err(|error| Error::Preflight(error.to_string()))?;
             let session = persistent_provider_config(
                 binding,
-                repository.root.clone(),
+                workspace.root().to_path_buf(),
                 diagnostics_dir,
                 sandbox,
                 self.config
@@ -392,27 +395,35 @@ impl Runtime {
         } else {
             let invocation = provider_execution(
                 binding,
-                repository.root.clone(),
+                workspace.root().to_path_buf(),
                 schema_path,
                 result_path,
                 diagnostics_dir,
                 sandbox,
                 &self.config,
             );
-            executor::invoke(&invocation, &context.rendered, |event| match event {
-                ProviderLifecycle::Spawned(identity) => store.attach_attempt_process(
-                    attempt_id,
-                    attempt_revision,
-                    generation,
-                    &identity,
-                ),
-                ProviderLifecycle::Progress(progress) => {
-                    store.record_agent_progress(attempt_id, generation, &progress)
-                }
-            })
+            executor::invoke_in_workspace(
+                &invocation,
+                &context.rendered,
+                workspace.is_folder(),
+                |event| match event {
+                    ProviderLifecycle::Spawned(identity) => store.attach_attempt_process(
+                        attempt_id,
+                        attempt_revision,
+                        generation,
+                        &identity,
+                    ),
+                    ProviderLifecycle::Progress(progress) => {
+                        store.record_agent_progress(attempt_id, generation, &progress)
+                    }
+                },
+            )
             .await?
         };
 
+        if workspace_record.directory_identity.is_some() {
+            ExecutionWorkspace::open(&workspace_record)?;
+        }
         let bytes = serde_json::to_vec(&outcome.result)
             .map_err(|error| Error::Preflight(error.to_string()))?;
         let contract = contract_context(kind, run_id, store)?;
@@ -421,11 +432,13 @@ impl Runtime {
             return Err(Error::Preflight("coder reported blocked".into()));
         }
         let result_artifact = artifacts.publish(store, attempt_id, &bytes, "application/json")?;
-        let changeset_artifact = if kind == CapabilityKind::Coder {
-            Some(publish_changeset(&artifacts, store, attempt_id, &repository)?.manifest_artifact)
-        } else {
-            None
-        };
+        let changeset_artifact = workspace.publish_attempt_changeset(
+            &artifacts,
+            store,
+            attempt_id,
+            kind == CapabilityKind::Coder,
+            folder_baseline,
+        )?;
         let current = store.attempt(attempt_id)?;
         store.finish_attempt_owned_with_result(
             attempt_id,
@@ -608,8 +621,7 @@ fn context_inputs(
     kind: CapabilityKind,
     run: &super::RunSnapshot,
     store: &Store,
-    artifacts: &ArtifactStore,
-    repository: &GitRepository,
+    workspace: &ExecutionWorkspace,
 ) -> Result<HashMap<String, ContextRef>> {
     let completed = |key: &str| {
         run.nodes
@@ -623,20 +635,12 @@ fn context_inputs(
         },
     )]);
     match kind {
-        CapabilityKind::Designer => {
-            inputs.insert(
-                "repo_view".into(),
-                ContextRef::WorkspaceSnapshot {
-                    value: serde_json::to_value(snapshot(repository)?)
-                        .map_err(|error| Error::Preflight(error.to_string()))?,
-                },
-            );
-        }
+        CapabilityKind::Designer => insert_workspace(&mut inputs, "repo_view", workspace)?,
         CapabilityKind::Coder => {
             if completed("designer") {
                 insert_result(&mut inputs, store, &run.id, "designer", "design")?;
             } else {
-                insert_workspace(&mut inputs, "repo_view", repository)?;
+                insert_workspace(&mut inputs, "repo_view", workspace)?;
             }
         }
         CapabilityKind::Tester => {
@@ -646,9 +650,9 @@ fn context_inputs(
             if completed("coder") {
                 insert_coder_result(&mut inputs, store, &run.id)?;
             } else {
-                insert_workspace(&mut inputs, "repo_view", repository)?;
+                insert_workspace(&mut inputs, "repo_view", workspace)?;
             }
-            insert_workspace(&mut inputs, "workspace_manifest", repository)?;
+            insert_workspace(&mut inputs, "workspace_manifest", workspace)?;
         }
         CapabilityKind::Reviewer => {
             if completed("designer") {
@@ -662,20 +666,18 @@ fn context_inputs(
             }
         }
     }
-    let _ = artifacts;
     Ok(inputs)
 }
 
 fn insert_workspace(
     inputs: &mut HashMap<String, ContextRef>,
     key: &str,
-    repository: &GitRepository,
+    workspace: &ExecutionWorkspace,
 ) -> Result<()> {
     inputs.insert(
         key.into(),
         ContextRef::WorkspaceSnapshot {
-            value: serde_json::to_value(snapshot(repository)?)
-                .map_err(|error| Error::Preflight(error.to_string()))?,
+            value: workspace.snapshot()?,
         },
     );
     Ok(())
@@ -703,9 +705,8 @@ fn team_role_instructions(
     kind: CapabilityKind,
     run: &super::RunSnapshot,
     configured: &str,
-    branch: &str,
+    workspace: &str,
 ) -> String {
-    let workspace = managed_branch_instructions(branch);
     if run.team.is_none() {
         return format!("{configured}\n{workspace}");
     }
@@ -724,7 +725,18 @@ fn team_role_instructions(
     format!("{configured}\n{workspace}\n{note}")
 }
 
+pub(super) fn workspace_instructions(workspace: &ExecutionWorkspace, branch: &str) -> String {
+    if workspace.is_folder() {
+        "The assigned workspace is a regular folder. Treat any references to a worktree as this folder. Do not initialize Git or operate on Git metadata. Explain if an action requires Git.".into()
+    } else {
+        managed_branch_instructions(branch)
+    }
+}
+
 pub(super) fn managed_branch_instructions(branch: &str) -> String {
+    if branch.is_empty() {
+        return "The isolated Git worktree uses a detached HEAD. Do not create, switch, rename, or delete Git branches or modify worktree Git metadata. If this task specifically requires a branch, ask the user to select a target branch in Archmage.".into();
+    }
     format!(
         "Current Archmage-managed branch: {branch}. Do not create, switch, rename, or delete Git branches or modify worktree Git metadata. Treat branch preparation requested by the user as already completed by Archmage."
     )

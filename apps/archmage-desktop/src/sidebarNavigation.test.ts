@@ -2,16 +2,18 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const appSource = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+const chatSource = readFileSync(new URL("./ChatHome.tsx", import.meta.url), "utf8");
 const styles = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
 const settingsStyles = readFileSync(new URL("./settings.css", import.meta.url), "utf8");
 
 describe("sidebar brand and navigation", () => {
   it("keeps management destinations out of the main sidebar", () => {
-    expect(appSource).toContain("智能体工作台");
-    expect(appSource).toContain("新建任务");
-    expect(appSource).not.toContain("<Bot size={17} />智能体管理");
-    expect(appSource).not.toContain("<Share2 size={17} />能力管理");
-    expect(appSource).not.toContain("<UsersRound size={17} />团队管理");
+    expect(chatSource).toContain("智能体工作台");
+    expect(chatSource).toContain("新建项目");
+    expect(chatSource).toContain("新建临时对话");
+    expect(chatSource).not.toContain("<Bot size={17} />智能体管理");
+    expect(chatSource).not.toContain("<Share2 size={17} />能力管理");
+    expect(chatSource).not.toContain("<UsersRound size={17} />团队管理");
     expect(appSource).toContain("<SettingsShell");
   });
 

@@ -1,11 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { AttemptResult, ChatFolder, ChatSummary, ChatTurnRequest, ChatTurnResponse, Project } from "./chatModel";
 import type {
   AgentInstanceInput,
   AgentInstallGuidance,
   AgentManagementSnapshot,
+  ArchmageLlmInput,
+  ArchmageLlmView,
+  CapabilityConfiguration,
   CapabilityConfigurationInput,
   CapabilityManagementSnapshot,
+  CreateCapabilityInput,
   NodeSnapshot,
   RunEvent,
   RunRequest,
@@ -33,13 +38,25 @@ export const api = {
     invoke<AgentManagementSnapshot>("bind_capability", { capability, agentInstanceId }),
   getCapabilityManagement: () =>
     invoke<CapabilityManagementSnapshot>("get_capability_management"),
-  saveCapabilityConfiguration: (input: CapabilityConfigurationInput) =>
-    invoke<CapabilityManagementSnapshot>("save_capability_configuration", { input }),
+  createCapability: (input: CreateCapabilityInput) =>
+    invoke<CapabilityConfiguration>("create_capability", { input }),
+  saveCapabilityConfiguration: ({ workspaceAccess, ...input }: CapabilityConfigurationInput) =>
+    invoke<CapabilityManagementSnapshot>("save_capability_configuration", { input, workspaceAccess }),
+  archmageLlmGet: () => invoke<ArchmageLlmView | null>("archmage_llm_get"),
+  archmageLlmSave: (input: ArchmageLlmInput) => invoke<ArchmageLlmView>("archmage_llm_save", { input }),
+  archmageLlmTest: (input: ArchmageLlmInput) => invoke<void>("archmage_llm_test", { input }),
   listTeams: () => invoke<Team[]>("list_teams"),
   createTeam: (name: string, graph: TeamGraph) => invoke<Team>("create_team", { name, graph }),
   saveTeam: (id: string, revision: number, name: string, graph: TeamGraph) =>
     invoke<Team>("save_team", { id, revision, name, graph }),
   listRuns: () => invoke<RunSummary[]>("list_runs"),
+  listChats: () => invoke<ChatSummary[]>("list_chats"),
+  listProjects: () => invoke<Project[]>("list_projects"),
+  createProject: (name: string, folder: string) => invoke<Project>("create_project", { name, folder }),
+  assignChatProject: (chatId: string, projectId: string) => invoke<void>("assign_chat_project", { chatId, projectId }),
+  inspectChatFolder: (folder: string) => invoke<ChatFolder>("inspect_chat_folder", { folder }),
+  submitChatTurn: (request: ChatTurnRequest) => invoke<ChatTurnResponse>("submit_chat_turn", { request }),
+  attemptResults: (runId: string) => invoke<AttemptResult[]>("list_run_attempt_results", { runId }),
   activeRunIds: () => invoke<string[]>("active_run_ids"),
   snapshot: (runId: string) => invoke<RunSnapshot>("get_run_snapshot", { runId }),
   events: (runId: string, afterSequence = 0) =>
