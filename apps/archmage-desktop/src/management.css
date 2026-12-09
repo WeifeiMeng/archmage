@@ -3,6 +3,7 @@
   border: 1px solid var(--border);
   border-radius: var(--panel-radius);
   background: var(--hero-gradient);
+  box-shadow: var(--shadow-sm);
 }
 
 .management-hero-top {
@@ -14,32 +15,41 @@
 
 .management-hero-copy { min-width: 0; overflow-wrap: anywhere; }
 .management-hero-copy .eyebrow { margin: 0 0 8px; }
-.management-hero-copy h1 { margin: 0; font-size: clamp(25px, 3.25vw, 36px); line-height: 1.16; letter-spacing: -.035em; }
-.management-hero-copy > p:last-child { max-width: 65ch; margin: 8px 0 0; color: var(--muted); font-size: 14px; line-height: 1.55; }
+.management-hero-copy h1 { margin: 0; font-size: clamp(22px, 2.6vw, 28px); font-weight: 650; line-height: 1.2; letter-spacing: -.028em; }
+.management-hero-copy > p:last-child { max-width: 65ch; margin: 8px 0 0; color: var(--muted); font-size: 13.5px; line-height: 1.6; }
 .management-hero-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .management-hero-actions button {
-  min-height: 40px;
+  min-height: 38px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
-  padding: 0 12px;
+  padding: 0 13px;
   border: 1px solid var(--border);
   border-radius: var(--control-radius);
   background: var(--surface);
   color: var(--text);
   font-size: 13px;
   font-weight: 600;
+  box-shadow: var(--shadow-sm);
+  transition: background 140ms ease, border-color 140ms ease;
 }
-.management-hero-actions button:hover:not(:disabled) { background: var(--surface-2); }
-.management-hero-actions button:disabled { opacity: .48; cursor: not-allowed; }
-.management-hero-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 16px; }
-.page-metric { min-width: 0; padding: 11px 12px; border: 1px solid var(--border); border-radius: var(--control-radius); background: var(--surface); overflow-wrap: anywhere; }
+.management-hero-actions button:hover:not(:disabled) { background: var(--surface-2); border-color: var(--border-strong); }
+.management-hero-actions button:disabled { opacity: .45; cursor: not-allowed; }
+.management-hero-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 18px; }
+.page-metric {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
 .page-metric > span, .page-metric > strong, .page-metric > small { display: block; }
-.page-metric > span { color: var(--muted); font-size: 11px; }
-.page-metric > strong { margin-top: 4px; color: var(--text); font-size: 18px; font-variant-numeric: tabular-nums; }
+.page-metric > span { color: var(--muted); font-size: 11.5px; font-weight: 500; }
+.page-metric > strong { margin-top: 5px; color: var(--text); font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 .page-metric > small { margin-top: 4px; color: var(--subtle-text); font-size: 11px; line-height: 1.4; }
-.page-metric.ready > strong { color: var(--accent); }
+.page-metric.ready > strong { color: var(--success); }
 .page-metric.warning > strong { color: var(--warning); }
 .page-metric.failed > strong { color: var(--danger); }
 

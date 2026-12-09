@@ -22,13 +22,12 @@ const timeline: TimelineState = {
 };
 
 describe("RunWorkbench", () => {
-  it("renders inspector first with Capability identity and timeline last", () => {
+  it("keeps the timeline without a node selector or inspector", () => {
     const html = renderToStaticMarkup(<RunWorkbench snapshot={snapshot} timeline={timeline} onRefresh={() => undefined} onCancel={() => undefined} onReveal={() => undefined} />);
-    expect(html.indexOf("节点检查器")).toBeLessThan(html.indexOf('role="separator"'));
-    expect(html.indexOf('role="separator"')).toBeLessThan(html.indexOf("运行时间线"));
-    expect(html).toContain("Coder 正在运行");
-    expect(html).toContain("Codex · codex");
+    expect(html).not.toContain("节点检查器");
+    expect(html).not.toContain("node-strip");
+    expect(html).not.toContain('role="separator"');
+    expect(html).toContain("运行时间线");
     expect(html).toContain("Inspecting provider events");
-    expect(html).not.toContain("Codex 正在执行");
   });
 });

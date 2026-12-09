@@ -27,7 +27,7 @@ pub struct ChatFolder {
     pub workspace_kind: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTurnRequest {
     pub request_id: String,
@@ -121,6 +121,10 @@ impl Runtime {
             folder: selection.source,
             workspace_kind: workspace_kind.into(),
         })
+    }
+
+    pub fn delete_chat(&self, chat: &str) -> Result<()> {
+        self.store()?.delete_chat(chat)
     }
 
     pub fn list_chats(&self) -> Result<Vec<ChatSummary>> {

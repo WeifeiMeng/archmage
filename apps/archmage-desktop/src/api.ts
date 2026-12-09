@@ -50,6 +50,7 @@ export const api = {
   saveTeam: (id: string, revision: number, name: string, graph: TeamGraph) =>
     invoke<Team>("save_team", { id, revision, name, graph }),
   listRuns: () => invoke<RunSummary[]>("list_runs"),
+  deleteChat: (chatId: string) => invoke<void>("delete_chat", { chatId }),
   listChats: () => invoke<ChatSummary[]>("list_chats"),
   listProjects: () => invoke<Project[]>("list_projects"),
   createProject: (name: string, folder: string) => invoke<Project>("create_project", { name, folder }),

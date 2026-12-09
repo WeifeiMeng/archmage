@@ -138,7 +138,7 @@ fn chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRecord> {
 impl Store {
     pub(crate) fn chat(&self, id: &str) -> Result<ChatRecord> {
         Ok(self.db.query_row(
-            &format!("SELECT {CHAT_COLUMNS} FROM chats c WHERE c.id=?1"),
+            &format!("SELECT {CHAT_COLUMNS} FROM chats c WHERE c.id=?1 AND c.deleted_at IS NULL"),
             [id],
             chat_row,
         )?)
@@ -177,13 +177,22 @@ impl Store {
         let existing = self
             .db
             .query_row(
-                "SELECT chat_id,run_id,request_hash FROM chat_turns WHERE request_id=?1",
+                "SELECT t.chat_id,t.run_id,t.request_hash,c.deleted_at IS NOT NULL
+                 FROM chat_turns t JOIN chats c ON c.id=t.chat_id WHERE t.request_id=?1",
                 [request],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
             )
             .optional()?;
         match existing {
-            Some((chat, run, original)) if original == hash => Ok(Some((chat, run))),
+            Some((_, _, _, true)) => Err(Error::Preflight("对话已删除".into())),
+            Some((chat, run, original, false)) if original == hash => Ok(Some((chat, run))),
             Some(_) => Err(Error::Preflight(
                 "submission ID belongs to a different message".into(),
             )),
@@ -204,7 +213,7 @@ impl Store {
             let (latest, ordinal, released, path): (String, i64, bool, String) = tx.query_row(
                 "SELECT t.run_id,t.ordinal,t.released_at IS NOT NULL,c.workspace_path
                  FROM chat_turns t JOIN chats c ON c.id=t.chat_id
-                 WHERE t.chat_id=?1 ORDER BY t.ordinal DESC LIMIT 1",
+                 WHERE t.chat_id=?1 AND c.deleted_at IS NULL ORDER BY t.ordinal DESC LIMIT 1",
                 [&input.chat.id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
@@ -373,9 +382,41 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn delete_chat(&mut self, chat: &str) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted: Option<bool> = tx
+            .query_row(
+                "SELECT deleted_at IS NOT NULL FROM chats WHERE id=?1",
+                [chat],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match deleted {
+            None => return Err(Error::Preflight("找不到要删除的对话".into())),
+            Some(true) => return Ok(()),
+            Some(false) => {}
+        }
+        let busy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_turns WHERE chat_id=?1 AND released_at IS NULL)",
+            [chat],
+            |row| row.get(0),
+        )?;
+        if busy {
+            return Err(Error::Preflight("请等待对话中的任务结束后再删除".into()));
+        }
+        tx.execute(
+            "UPDATE chats SET deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            [chat],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_chats(&self) -> Result<Vec<ChatSummary>> {
         let mut chats = self.db.prepare(&format!(
-            "SELECT {CHAT_COLUMNS} FROM chats c ORDER BY c.updated_at DESC,c.id DESC"
+            "SELECT {CHAT_COLUMNS} FROM chats c WHERE c.deleted_at IS NULL ORDER BY c.updated_at DESC,c.id DESC"
         ))?;
         let mut turns = self.db.prepare(
             "SELECT t.request_id,r.id,t.parent_run_id,r.goal,t.team_id,t.team_name,r.state,r.outcome,

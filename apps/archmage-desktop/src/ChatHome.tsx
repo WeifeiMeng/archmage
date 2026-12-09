@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowLeft, ArrowUp, ChevronRight, Folder, FolderPlus, GitBranch, History, LoaderCircle, MessageSquare, PanelLeft, Plus, Settings, SlidersHorizontal } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowUp, ChevronRight, Folder, FolderPlus, GitBranch, History, LoaderCircle, MessageSquare, PanelLeft, Plus, Settings, SlidersHorizontal, Trash2 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -33,6 +33,9 @@ export function ChatHome({
 }: ChatHomeProps) {
   const desktop = isTauri();
   const [history, setHistory] = useState<{ chats: ChatSummary[]; runs: RunSummary[] }>({ chats: [], runs: [] });
+  const [deletingChat, setDeletingChat] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deletionPending = useRef(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectsError, setProjectsError] = useState<string | null>(null);
@@ -85,7 +88,7 @@ export function ChatHome({
   const waiting = awaitingRun || Boolean(lastTurn && (isActive(lastTurn.state) || !lastTurn.readyForContinuation));
   const bindingIssues = team && setup ? runBindingIssues(setup.agents, team.graph.nodes.map((node) => node.capability)) : [];
   const canSend = desktop && !setupLoading && !setupError && !!team && !!folder
-    && !bindingIssues.length && !!draft.goal.trim() && !waiting && !busy && !selectingFolder;
+    && !bindingIssues.length && !!draft.goal.trim() && !waiting && !busy && !selectingFolder && deletingChat !== selected;
   const hasActiveRun = history.chats.some((item) =>
     item.turns.some((turn) => isActive(turn.state) || !turn.readyForContinuation),
   ) || Object.entries(acceptedRuns).some(([chatId, runId]) =>
@@ -327,13 +330,54 @@ export function ChatHome({
   const headerPath = chat?.workspace ?? project?.folder;
   const chatTitle = chat?.title ?? (project ? "新对话" : "临时对话");
 
+  async function deleteConversation(item: ChatSummary) {
+    if (deletionPending.current) return;
+    deletionPending.current = true;
+    setDeletingChat(item.id);
+    setDeleteError(null);
+    try {
+      const confirmed = await confirm(`删除「${item.title}」的历史记录？项目文件和工作区会保留。`, {
+        title: "删除对话", kind: "warning", okLabel: "删除", cancelLabel: "取消",
+      });
+      if (!confirmed) return;
+      await api.deleteChat(item.id);
+      await historyRequest.current;
+      const runs = new Set(item.turns.map((turn) => turn.runId));
+      setHistory((current) => ({
+        chats: current.chats.filter((chat) => chat.id !== item.id),
+        runs: current.runs.filter((run) => !runs.has(run.id)),
+      }));
+      setAcceptedRuns(({ [item.id]: _removed, ...rest }) => rest);
+      setDrafts(({ [item.id]: _removed, ...rest }) => rest);
+      retries.current.delete(item.id);
+      if (selectedRef.current === item.id) {
+        navigateChat(item.projectId ? projectDraftKey(item.projectId) : temporaryDraft);
+      }
+      await refreshHistory();
+    } catch (reason) {
+      setDeleteError(`删除对话失败：${String(reason)}`);
+    } finally {
+      deletionPending.current = false;
+      setDeletingChat(null);
+    }
+  }
+
   function chatRow(item: ChatSummary) {
     const latest = item.turns.at(-1);
-    return <button key={item.id} className={selected === item.id && !detail ? "active" : ""}
-      aria-current={selected === item.id && !detail ? "page" : undefined} onClick={() => navigateChat(item.id)}>
-      <MessageSquare size={15} />
-      <span className="run-copy"><strong>{item.title}</strong>{latest && <small>{latest.teamName} · {runStateLabel(latest.state, latest.outcome)}</small>}</span>
-    </button>;
+    const running = item.turns.some((turn) => isActive(turn.state) || !turn.readyForContinuation);
+    const locked = running || submitting.has(item.id) || Boolean(acceptedRuns[item.id] && !item.turns.some((turn) => turn.runId === acceptedRuns[item.id]));
+    const current = selected === item.id && !detail;
+    return <div key={item.id} className={`chat-history-row${current ? " active" : ""}`}>
+      <button className="chat-history-open" aria-current={current ? "page" : undefined} onClick={() => navigateChat(item.id)}>
+        <MessageSquare size={15} />
+        <span className="run-copy"><strong>{item.title}</strong>{latest && <small>{latest.teamName} · {runStateLabel(latest.state, latest.outcome)}</small>}</span>
+      </button>
+      <button type="button" className="chat-history-delete" aria-label={`删除对话 ${item.title}`}
+        title={locked ? "请等待任务结束后再删除" : "删除对话"}
+        disabled={locked || deletingChat !== null} onClick={() => void deleteConversation(item)}>
+        {deletingChat === item.id ? <LoaderCircle size={14} className="spin" /> : <Trash2 size={14} />}
+      </button>
+    </div>;
   }
 
   return <div className="app-shell chat-home" hidden={!active}>
@@ -347,6 +391,7 @@ export function ChatHome({
         <div><strong>Archmage</strong><span>智能体工作台</span></div>
       </div>
       <div className="chat-sidebar-scroll">
+        {deleteError && <p className="chat-delete-error" role="alert">{deleteError}</p>}
         <div className="chat-sidebar-section">
           <h2 className="section-label">项目</h2>
           <button type="button" className="chat-action chat-project-create" disabled={!desktop} onClick={() => {
@@ -437,6 +482,10 @@ export function ChatHome({
           <div className="chat-empty-icon"><img src="/archmage-wizard-cutout.png" alt="" /></div>
           <h1>{project ? `在${project.name}中开始任务` : "把任务交给你的团队"}</h1>
           <p>{project ? "选择团队，描述你想在这个项目里完成的任务。" : "选一个文件夹和团队，描述你想完成的任务。"}</p>
+          <div className="chat-empty-hints" aria-hidden="true">
+            <span><kbd>Enter</kbd> 发送任务</span>
+            <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+          </div>
         </div> : <div className="chat-loading" role="status"><LoaderCircle className="spin" size={20} />正在读取对话</div>}
       </div>
       {(isNewChat || chat) && <div className="chat-composer-area">
@@ -449,41 +498,46 @@ export function ChatHome({
           event.preventDefault();
           void send();
         }}>
-          <label className="chat-team-picker">
-            <span>Team</span>
-            <select className="chat-chip chat-team" title={team?.name} disabled={!desktop || busy || setupLoading || !teams.length}
-              value={team?.id ?? ""} onChange={(event) => updateDraft(selected, { teamId: event.target.value })}>
-              <option value="" disabled>{setupLoading ? "正在读取 Team…" : "选择 Team"}</option>
-              {teams.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-            </select>
-          </label>
-          <div className="chat-composer">
-            <textarea ref={input} aria-label="任务消息" rows={3} value={draft.goal}
-              placeholder={chat ? "继续交给团队的任务…" : "描述要完成的任务…"}
-              disabled={busy} onChange={(event) => updateDraft(selected, { goal: event.target.value })}
-              onCompositionStart={() => { isComposing.current = true; }}
-              onCompositionEnd={() => { isComposing.current = false; }}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || isComposing.current || event.keyCode === 229) return;
-                event.preventDefault();
-                void send();
-              }} />
-            <div className="chat-composer-tools">
-              {chat || isProjectDraft ? <span className="chat-chip chat-folder" title={folder?.folder}><Folder size={14} /><span>{folderName}</span></span>
-                : <button type="button" className="chat-chip chat-folder" aria-label="选择文件夹" title={draft.folder?.folder}
-                  disabled={!desktop || busy || selectingFolder} onClick={() => void chooseFolder()}>
-                  {selectingFolder ? <LoaderCircle className="spin" size={14} /> : <Folder size={14} />}
-                  <span>{folderName ?? "选择文件夹"}</span>
-                </button>}
-              {!chat && folder?.workspaceKind === "git_worktree" && <details className="chat-branch">
-                <summary className="chat-chip"><SlidersHorizontal size={14} />高级选项</summary>
-                <label className="chat-branch-field">新建分支（可选）
-                  <input value={draft.targetBranch} disabled={busy} placeholder="留空则不新建分支"
-                    onChange={(event) => updateDraft(selected, { targetBranch: event.target.value })} />
-                </label>
-              </details>}
-              <button type="submit" className="chat-send" aria-label="发送任务" title="发送任务"
-                disabled={!canSend}>{busy ? <LoaderCircle className="spin" size={19} /> : <ArrowUp size={20} />}</button>
+          <div className="chat-composer-shell">
+            <div className="chat-composer-topbar">
+              <label className="chat-team-picker">
+                <span>Team</span>
+                <select className="chat-chip chat-team" title={team?.name} disabled={!desktop || busy || setupLoading || !teams.length}
+                  value={team?.id ?? ""} onChange={(event) => updateDraft(selected, { teamId: event.target.value })}>
+                  <option value="" disabled>{setupLoading ? "正在读取 Team…" : "选择 Team"}</option>
+                  {teams.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                </select>
+              </label>
+              <span className="chat-composer-mode" aria-hidden="true">Enter 发送 · Shift+Enter 换行</span>
+            </div>
+            <div className="chat-composer">
+              <textarea ref={input} aria-label="任务消息" rows={3} value={draft.goal}
+                placeholder={chat ? "继续交给团队的任务…" : "描述要完成的任务…"}
+                disabled={busy} onChange={(event) => updateDraft(selected, { goal: event.target.value })}
+                onCompositionStart={() => { isComposing.current = true; }}
+                onCompositionEnd={() => { isComposing.current = false; }}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || isComposing.current || event.keyCode === 229) return;
+                  event.preventDefault();
+                  void send();
+                }} />
+              <div className="chat-composer-tools">
+                {chat || isProjectDraft ? <span className="chat-chip chat-folder" title={folder?.folder}><Folder size={14} /><span>{folderName}</span></span>
+                  : <button type="button" className="chat-chip chat-folder" aria-label="选择文件夹" title={draft.folder?.folder}
+                    disabled={!desktop || busy || selectingFolder} onClick={() => void chooseFolder()}>
+                    {selectingFolder ? <LoaderCircle className="spin" size={14} /> : <Folder size={14} />}
+                    <span>{folderName ?? "选择文件夹"}</span>
+                  </button>}
+                {!chat && folder?.workspaceKind === "git_worktree" && <details className="chat-branch">
+                  <summary className="chat-chip"><SlidersHorizontal size={14} />高级选项</summary>
+                  <label className="chat-branch-field">新建分支（可选）
+                    <input value={draft.targetBranch} disabled={busy} placeholder="留空则不新建分支"
+                      onChange={(event) => updateDraft(selected, { targetBranch: event.target.value })} />
+                  </label>
+                </details>}
+                <button type="submit" className="chat-send" aria-label="发送任务" title="发送任务"
+                  disabled={!canSend}>{busy ? <LoaderCircle className="spin" size={18} /> : <ArrowUp size={18} />}</button>
+              </div>
             </div>
           </div>
         </form>

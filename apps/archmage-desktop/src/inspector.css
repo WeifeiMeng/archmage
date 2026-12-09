@@ -19,15 +19,17 @@
 
 .result-meta span {
   color: var(--subtle-text);
-  font-size: 12px;
-  letter-spacing: 0.09em;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
 .result-meta code {
   margin-top: 5px;
   color: var(--text);
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -39,8 +41,8 @@
   align-items: flex-start;
   margin: 18px;
   padding: 14px;
-  border: 1px dashed var(--border);
-  border-radius: 9px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 10px;
   color: var(--muted);
 }
 
@@ -50,14 +52,14 @@
 }
 
 .waiting-result strong {
-  font-size: 11px;
+  font-size: 13px;
   color: var(--text);
 }
 
 .waiting-result span {
   margin-top: 4px;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .output-section {
@@ -70,20 +72,20 @@
 
 .result-summary > div {
   margin-bottom: 14px;
-  padding-left: 11px;
+  padding-left: 12px;
   border-left: 2px solid var(--accent);
 }
 
 .result-summary span {
-  color: var(--accent);
-  font: 600 11px ui-monospace, SFMono-Regular, monospace;
+  color: var(--accent-strong);
+  font: 600 11px var(--font-mono);
   text-transform: uppercase;
 }
 
 .result-summary p {
   margin: 5px 0 0;
   color: var(--text);
-  font-size: 11px;
+  font-size: 13px;
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -105,7 +107,7 @@
 
 .compact-event > span {
   color: var(--muted);
-  font: 11px ui-monospace, SFMono-Regular, monospace;
+  font: 11px var(--font-mono);
 }
 
 .compact-event pre {
@@ -168,13 +170,13 @@
   margin-top: 10px;
   overflow: hidden;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--surface-2);
 }
 
 .agent-live-heading {
-  min-height: 52px;
-  padding: 10px 12px;
+  min-height: 50px;
+  padding: 10px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -191,7 +193,7 @@
 
 .agent-live-title svg {
   flex: 0 0 auto;
-  color: var(--accent);
+  color: var(--accent-strong);
 }
 
 .agent-live-title strong,
@@ -201,18 +203,18 @@
 
 .agent-live-title strong {
   color: var(--text);
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .agent-live-title span {
-  margin-top: 3px;
+  margin-top: 2px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .agent-live-count {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   white-space: nowrap;
 }
 
@@ -223,7 +225,7 @@
 }
 
 .agent-progress-feed li {
-  padding: 11px 12px;
+  padding: 11px 14px;
 }
 
 .agent-progress-feed li + li {
@@ -240,9 +242,9 @@
 
 .agent-progress-meta span,
 .agent-progress-meta code {
-  color: var(--accent);
-  font: 600 10px ui-monospace, SFMono-Regular, monospace;
-  letter-spacing: .06em;
+  color: var(--accent-strong);
+  font: 600 11px var(--font-mono);
+  letter-spacing: .05em;
   text-transform: uppercase;
 }
 
@@ -252,12 +254,12 @@
 
 .agent-progress-feed strong {
   color: var(--text);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .agent-progress-feed pre {
-  margin: 7px 0 0;
-  max-height: 180px;
+  margin: 8px 0 0;
+  max-height: 200px;
   overflow: auto;
 }
 
@@ -265,15 +267,15 @@
   display: block;
   margin-top: 7px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 
 .agent-live-empty {
   margin: 0;
-  padding: 12px;
+  padding: 14px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.55;
 }
 
@@ -296,38 +298,4 @@
 
 .preflight.checking svg {
   color: var(--warning);
-}
-
-.preflight.failed {
-  border-color: var(--danger);
-  background: var(--danger-bg);
-}
-
-.preflight.failed svg {
-  color: var(--danger);
-}
-
-.preflight.preview {
-  border-color: var(--border);
-  background: var(--surface-2);
-}
-
-.preflight.preview svg {
-  color: var(--info);
-}
-
-.preflight > button {
-  margin-left: auto;
-  border: 1px solid var(--danger);
-  border-radius: 7px;
-  background: transparent;
-  color: var(--danger);
-  padding: 0 10px;
-  font-size: 12px;
-}
-
-@media (max-width: 680px) {
-  .chat-workbench .panel { min-height: 0; }
-  .chat-workbench .timeline { max-height: none; padding-bottom: 20px; }
-  .agent-progress-meta { flex-wrap: wrap; overflow-wrap: anywhere; }
 }

@@ -282,6 +282,14 @@ fn inspect_chat_folder(state: State<'_, AppState>, folder: PathBuf) -> Result<Ch
 }
 
 #[tauri::command]
+fn delete_chat(state: State<'_, AppState>, chat_id: String) -> Result<(), String> {
+    state
+        .runtime
+        .delete_chat(&chat_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn list_chats(state: State<'_, AppState>) -> Result<Vec<ChatSummary>, String> {
     state
         .runtime
@@ -501,6 +509,7 @@ pub fn run() {
             start_run,
             inspect_chat_folder,
             list_chats,
+            delete_chat,
             list_projects,
             create_project,
             assign_chat_project,

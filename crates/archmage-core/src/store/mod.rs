@@ -201,6 +201,7 @@ impl Store {
             tx.execute_batch(include_str!(
                 "../../migrations/0022_custom_capabilities.sql"
             ))?;
+            tx.execute_batch(include_str!("../../migrations/0023_deleted_chats.sql"))?;
         } else {
             let mut version: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
@@ -299,7 +300,11 @@ impl Store {
                 ))?;
                 version = 22;
             }
-            if version != 22 {
+            if version == 22 {
+                tx.execute_batch(include_str!("../../migrations/0023_deleted_chats.sql"))?;
+                version = 23;
+            }
+            if version != 23 {
                 return Err(Error::Preflight(format!(
                     "unsupported database schema {version}"
                 )));
@@ -355,6 +360,8 @@ impl Store {
             "SELECT r.id,r.goal,r.state,r.revision,r.outcome,r.definition_json,r.created_at,
                     COALESCE(MAX(e.event_seq),0)
              FROM runs r LEFT JOIN events e ON e.run_id=r.id
+             WHERE NOT EXISTS(SELECT 1 FROM chat_turns t JOIN chats c ON c.id=t.chat_id
+                              WHERE t.run_id=r.id AND c.deleted_at IS NOT NULL)
              GROUP BY r.id ORDER BY r.created_at DESC, r.id DESC",
         )?;
         Ok(query

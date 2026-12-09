@@ -60,7 +60,7 @@ export type AttemptResult = NonNullable<NodeSnapshot["result"]> & {
   fileChanges?: { path: string; change: "added" | "modified" | "deleted" }[];
 };
 
-export type RunTarget = { runId: string; nodeId?: string; attemptId?: string };
+export type RunTarget = { runId: string };
 
 export type AttemptReply = {
   nodeId: string;

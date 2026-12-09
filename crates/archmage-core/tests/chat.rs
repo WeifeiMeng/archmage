@@ -487,3 +487,41 @@ async fn routed_team_requires_its_own_model_before_creating_a_chat() {
     assert!(runtime.list_chats().unwrap().is_empty());
     assert!(runtime.list_runs().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn deleting_a_chat_hides_its_runs_and_preserves_the_project_and_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, config, team, _) = setup(temp.path());
+    let folder = temp.path().join("workspace");
+    fs::create_dir(&folder).unwrap();
+    let project = runtime.create_project("My project", &folder).unwrap();
+    let mut request = message(&team, "first task");
+    request.project_id = Some(project.id.clone());
+    let submission = runtime.submit_chat_turn(request.clone()).await.unwrap();
+    let (chat, run) = accepted(submission.result);
+    assert!(runtime.delete_chat(&chat).is_err());
+    runtime
+        .run_chat_to_terminal(submission.prepared.unwrap())
+        .await
+        .unwrap();
+    assert!(folder.join("previous.txt").exists());
+
+    runtime.delete_chat(&chat).unwrap();
+    runtime.delete_chat(&chat).unwrap();
+    let reopened = Runtime::open(config).unwrap();
+    assert!(reopened.list_chats().unwrap().is_empty());
+    assert!(
+        reopened
+            .list_runs()
+            .unwrap()
+            .iter()
+            .all(|item| item.id != run)
+    );
+    assert_eq!(reopened.list_projects().unwrap()[0].id, project.id);
+    assert!(folder.join("previous.txt").exists());
+    assert!(reopened.submit_chat_turn(request).await.is_err());
+    let mut follow_up = message(&team, "follow-up");
+    follow_up.chat_id = Some(chat);
+    follow_up.parent_run_id = Some(run);
+    assert!(reopened.submit_chat_turn(follow_up).await.is_err());
+}

@@ -83,7 +83,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (folder, identity, assigned): (String, String, Option<String>) = tx
             .query_row(
-                "SELECT folder,source_identity,project_id FROM chats WHERE id=?1",
+                "SELECT folder,source_identity,project_id FROM chats WHERE id=?1 AND deleted_at IS NULL",
                 [chat_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )

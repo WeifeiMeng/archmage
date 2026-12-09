@@ -71,10 +71,10 @@ export function ChatTurnMessage({ turn, workspaceKind, onRefresh }: ChatTurnMess
     {actionError && <p className="chat-turn-status" role="alert">{actionError}</p>}
     {!running && !turn.readyForContinuation && !finalText && ["completed", "blocked", "failed"].includes(turn.state)
       && <p className="chat-turn-status" role="status"><LoaderCircle className="spin" size={14} />Archmage 正在整理最终答复</p>}
-    {finalText && <section className="capability-reply" aria-label="Archmage 最终答复">
-      <div className="capability-avatar"><img className="archmage-reply-mark" src="/archmage-wizard-cutout.png" alt="" /></div>
+    {finalText && <section className="capability-reply capability-reply-final" aria-label="Archmage 最终答复">
+      <div className="capability-avatar capability-avatar-archmage"><img className="archmage-reply-mark" src="/archmage-wizard-cutout.png" alt="" /></div>
       <div className="capability-reply-content">
-        <header className="capability-reply-heading"><strong>Archmage</strong><span>最终答复</span></header>
+        <header className="capability-reply-heading"><strong>Archmage</strong><span className="chat-reply-badge final">最终答复</span></header>
         <div className="chat-reply-text"><p>{finalText}</p></div>
       </div>
     </section>}
@@ -134,7 +134,7 @@ function CapabilityReply({ reply, snapshot, workspaceKind, report }: {
     <div className="capability-reply-content">
       <header className="capability-reply-heading">
         <strong>{report ? "Archmage" : name}</strong>
-        <span>{report ? `${name} · ` : ""}{runStateLabel(reply.state)}</span>
+        <span className={`chat-reply-badge ${reply.state}`}>{report ? `${name} · ` : ""}{runStateLabel(reply.state)}</span>
       </header>
       <div className="chat-reply-text">
         {mainText && <p>{mainText}</p>}
@@ -196,7 +196,7 @@ function ResultDetails({ result, workspaceKind }: { result: NonNullable<AttemptR
     </li>)}</ul></section>}
     {result.fileChanges ? <section className="chat-file-changes">
       <h4>文件改动 · {result.fileChanges.length} 项</h4>
-      {result.fileChanges.length === 0 ? <p>没有文件改动</p> : <ul>{result.fileChanges.map((item) => <li key={item.path}>
+      {result.fileChanges.length === 0 ? <p>没有文件改动</p> : <ul>{result.fileChanges.map((item) => <li key={item.path} data-change={item.change}>
         <span>{({ added: "新增", modified: "修改", deleted: "删除" })[item.change]}</span><code>{item.path}</code>
       </li>)}</ul>}
     </section> : paths.length > 0 && <section><h4>报告的改动文件</h4>

@@ -9,8 +9,8 @@ type SettingsViewProps = {
 };
 
 const themes: Array<{ value: Theme; label: string; description: string; icon: typeof Sun }> = [
-  { value: "light", label: "浅色", description: "柔和自然的浅灰绿界面", icon: Sun },
-  { value: "dark", label: "暗色", description: "适合低光环境的深色界面", icon: Moon },
+  { value: "light", label: "浅色", description: "清澈通透的日间工作室界面", icon: Sun },
+  { value: "dark", label: "暗色", description: "沉浸深邃的暗夜工作台界面", icon: Moon },
 ];
 
 export function SettingsView({ theme, onThemeChange }: SettingsViewProps) {

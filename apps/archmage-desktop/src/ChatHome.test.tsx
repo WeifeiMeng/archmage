@@ -5,7 +5,7 @@ import { ChatHome } from "./ChatHome";
 
 const { api, open, confirm } = vi.hoisted(() => ({
   api: {
-    listChats: vi.fn(), listRuns: vi.fn(), listTeams: vi.fn(), getAgentManagement: vi.fn(),
+    listChats: vi.fn(), deleteChat: vi.fn(), listRuns: vi.fn(), listTeams: vi.fn(), getAgentManagement: vi.fn(),
     listProjects: vi.fn(), createProject: vi.fn(), assignChatProject: vi.fn(),
     inspectChatFolder: vi.fn(), submitChatTurn: vi.fn(), onRunEvent: vi.fn(),
     snapshot: vi.fn(), events: vi.fn(), attemptResults: vi.fn(), cancelRun: vi.fn(),
@@ -46,6 +46,34 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("chat task home", () => {
+  it("removes a selected project chat after confirmation and returns to the same project", async () => {
+    api.listProjects.mockResolvedValue([scriptsProject]);
+    api.listChats.mockResolvedValue([{ ...existingChat, projectId: scriptsProject.id }]);
+    api.listRuns.mockResolvedValue([{ id: lastTurn.runId, goal: lastTurn.goal, state: "completed" }]);
+    api.deleteChat.mockImplementation(async () => {
+      api.listChats.mockResolvedValue([]);
+      api.listRuns.mockResolvedValue([]);
+    });
+    confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    render(<ChatHome {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
+    const remove = screen.getByRole("button", { name: "删除对话 导出脚本" });
+    fireEvent.click(remove);
+    await waitFor(() => expect((remove as HTMLButtonElement).disabled).toBe(false));
+    expect(api.deleteChat).not.toHaveBeenCalled();
+    fireEvent.click(remove);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^导出脚本/ })).toBeNull());
+    expect(api.deleteChat).toHaveBeenCalledWith(existingChat.id);
+    expect(screen.queryByRole("button", { name: /^准备导出脚本/ })).toBeNull();
+    expect(await screen.findByRole("button", { name: "在 脚本工具 中新建对话" })).toBeTruthy();
+  });
+
+  it("keeps deletion unavailable while a chat is running", async () => {
+    api.listChats.mockResolvedValue([{ ...existingChat, turns: [{ ...lastTurn, state: "running", readyForContinuation: false }] }]);
+    render(<ChatHome {...props} />);
+    expect((await screen.findByRole<HTMLButtonElement>("button", { name: "删除对话 导出脚本" })).disabled).toBe(true);
+  });
+
   it("creates a project before sending and inherits its folder for the first message", async () => {
     open.mockResolvedValue("/scripts");
     api.createProject.mockResolvedValue({ ...scriptsProject, name: "scripts" });
@@ -98,14 +126,14 @@ describe("chat task home", () => {
       api.listChats.mockResolvedValue([{ ...existingChat, projectId: scriptsProject.id }]);
     });
     render(<ChatHome {...props} />);
-    fireEvent.click(await screen.findByRole("button", { name: /导出脚本/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
     const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "任务消息" });
     fireEvent.change(input, { target: { value: "保留这个续写草稿" } });
     expect(screen.queryByRole("button", { name: "归入其他项目" })).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: "归入脚本工具" }));
     await waitFor(() => expect(api.assignChatProject).toHaveBeenCalledWith(existingChat.id, scriptsProject.id));
     const conversations = await screen.findByRole("navigation", { name: "脚本工具的对话" });
-    await waitFor(() => expect(within(conversations).getByRole("button", { name: /导出脚本/ })).toBeTruthy());
+    await waitFor(() => expect(within(conversations).getByRole("button", { name: /^导出脚本/ })).toBeTruthy());
     expect(input.value).toBe("保留这个续写草稿");
     expect(screen.queryByRole("button", { name: "归入脚本工具" })).toBeNull();
   });
@@ -139,7 +167,7 @@ describe("chat task home", () => {
   it("switches the team for a new Run while retaining the parent and draft through settings", async () => {
     api.submitChatTurn.mockResolvedValue({ status: "accepted", chatId: "chat-1", runId: "run-2" });
     const { rerender } = render(<ChatHome {...props} />);
-    fireEvent.click(await screen.findByRole("button", { name: /导出脚本/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
     const composer = within(screen.getByRole("form", { name: "发送任务" }));
     expect(composer.getByRole<HTMLSelectElement>("combobox", { name: "Team" }).value).toBe("dev");
     fireEvent.change(composer.getByRole("combobox", { name: "Team" }), { target: { value: "test" } });
@@ -161,7 +189,7 @@ describe("chat task home", () => {
       .mockResolvedValueOnce({ status: "accepted", chatId: "chat-1", runId: "run-2" });
     confirm.mockResolvedValue(true);
     render(<ChatHome {...props} />);
-    fireEvent.click(await screen.findByRole("button", { name: /导出脚本/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
     fireEvent.change(screen.getByRole("textbox", { name: "任务消息" }), { target: { value: "修复中断后的改动" } });
     fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
     await waitFor(() => expect(api.submitChatTurn).toHaveBeenCalledTimes(2));
@@ -184,7 +212,7 @@ describe("chat task home", () => {
       nodeId: "review", attemptId: "attempt-1", resultArtifactId: "review-result", output: { summary: "审阅通过" },
     }]);
     render(<ChatHome {...props} />);
-    fireEvent.click(await screen.findByRole("button", { name: /导出脚本/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
     await screen.findByText("审阅通过");
     fireEvent.click(screen.getByRole("button", { name: "运行详情" }));
     const routing = await screen.findByRole("region", { name: "动态路由" });
@@ -203,7 +231,7 @@ describe("chat task home", () => {
     api.events.mockResolvedValue([{ sequence: 1, event_type: "routing.started", payload: { sequence: 1 } }]);
 
     render(<ChatHome {...props} />);
-    fireEvent.click(await screen.findByRole("button", { name: /导出脚本/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
     expect(await screen.findByText("正在选择 Capability")).toBeTruthy();
     expect(screen.queryByText("等待 Capability 回复")).toBeNull();
   });
@@ -225,7 +253,7 @@ describe("chat task home", () => {
       { nodeId: "node-1", attemptId: "attempt-1", output: { summary_markdown: "第一次执行结果" }, fileChanges: [{ path: "export.py", change: "modified" }] },
     ]);
     render(<ChatHome {...props} />);
-    fireEvent.click(await screen.findByRole("button", { name: /导出脚本/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
     await screen.findByText("导出逻辑已经修改，接下来验证生成的文件。");
     const replies = [screen.getByRole("region", { name: "Archmage 汇报 · Coder" }), screen.getByRole("region", { name: "Coder 的回复" })];
     expect(within(screen.getByRole("region", { name: "Archmage 最终答复" })).getByText("已完成导出逻辑的修改，并验证了生成结果。")).toBeTruthy();
