@@ -447,6 +447,8 @@
 .chat-activity { margin: 8px 0; font-size: 12px; color: var(--muted); }
 .chat-activity summary { cursor: pointer; width: fit-content; }
 .chat-activity p { margin: 5px 0 5px 9px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-delivery-source pre { padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--code-bg); }
+.chat-turn-phase { margin-left: 2px; min-width: 0; }
 .chat-file-changes ul { display: grid; gap: 5px; margin: 8px 0 4px; padding: 0; list-style: none; }
 .chat-file-changes li {
   display: flex;
@@ -824,3 +826,11 @@ select.chat-chip { appearance: auto; font-family: inherit; background: var(--sur
 .chat-history-row:not(:hover):not(:focus-within):not(.active) .chat-history-delete:disabled { opacity: 0; }
 .chat-delete-error { color: var(--danger); font-size: 12px; margin: 8px; overflow-wrap: anywhere; }
 .run-view > .timeline-panel { margin-top: 16px; min-height: 0; }
+
+.chat-run-actions > .chat-run-toggle { min-height: 28px; margin-top: 0; padding: 2px 6px; font-size: 11px; }
+.chat-run-details { margin-top: 4px; padding: 8px 12px; font-size: 12px; }
+.chat-delivery-flow ol { gap: 6px; margin-top: 0; padding-inline-start: 16px; }
+.chat-delivery-step, .chat-delivery-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.chat-delivery-step > span, .chat-delivery-flow p { color: var(--muted); }
+.chat-delivery-links { font-size: 11px; }
+.chat-delivery-flow ol + .chat-delivery-step { margin-top: 6px; padding-inline-start: 16px; }

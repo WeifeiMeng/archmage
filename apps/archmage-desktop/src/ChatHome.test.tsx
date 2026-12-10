@@ -215,8 +215,9 @@ describe("chat task home", () => {
     fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
     await screen.findByText("审阅通过");
     fireEvent.click(screen.getByRole("button", { name: "运行详情" }));
-    const routing = await screen.findByRole("region", { name: "动态路由" });
-    expect(within(routing).getByText("交给 代码审阅员")).toBeTruthy();
+    const routing = await screen.findByRole("region", { name: "交付与流转" });
+    expect(within(routing).getByText("你 → Archmage → 代码审阅员")).toBeTruthy();
+    expect(within(routing).getByText("代码审阅员 → Archmage → 你")).toBeTruthy();
     expect(within(routing).getByText("用户只要求审阅")).toBeTruthy();
     expect(within(routing).getByText("选择完成")).toBeTruthy();
     expect(within(routing).getByText("已收到审阅结果")).toBeTruthy();
@@ -225,15 +226,69 @@ describe("chat task home", () => {
     expect(links[0].getAttribute("href")).toBe(links[1].getAttribute("href"));
   });
 
-  it("shows routing progress before the first member executes", async () => {
+  it.each([[1, "Archmage 正在判断下一步"], [2, "Archmage 正在判断是否已解答"]])("shows routing phase %s", async (sequence, status) => {
     api.listChats.mockResolvedValue([{ ...existingChat, turns: [{ ...lastTurn, state: "running" }] }]);
     api.snapshot.mockResolvedValue({ state: "running", team: { graph: { mode: "routed" } }, nodes: [], capabilityConfigurations: {} });
-    api.events.mockResolvedValue([{ sequence: 1, event_type: "routing.started", payload: { sequence: 1 } }]);
+    api.events.mockResolvedValue([{ sequence: 1, event_type: "routing.started", payload: { sequence } }]);
 
     render(<ChatHome {...props} />);
     fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
-    expect(await screen.findByText("正在选择 Capability")).toBeTruthy();
+    expect(await screen.findByText(status)).toBeTruthy();
     expect(screen.queryByText("等待 Capability 回复")).toBeNull();
+  });
+
+  it("keeps uncommitted Agent output and failures in execution details", async () => {
+    api.listChats.mockResolvedValue([{ ...existingChat, turns: [{ ...lastTurn, state: "running", readyForContinuation: false }] }]);
+    api.snapshot.mockResolvedValue({
+      id: "run-1", state: "running", team: { graph: { mode: "routed" } }, capabilityConfigurations: {},
+      nodes: [{ id: "node-1", key: "coder", state: "running" }],
+    });
+    api.events.mockResolvedValue([
+      { sequence: 1, event_type: "node.failed", node_id: "node-1", attempt_id: "aborted", payload: { reason: "连接已断开" } },
+      { sequence: 2, event_type: "node.started", node_id: "node-1", attempt_id: "active", payload: {} },
+      { sequence: 3, event_type: "agent.progress", node_id: "node-1", attempt_id: "active", payload: { kind: "tool", label: "Shell", text: "运行检查" } },
+    ]);
+    render(<ChatHome {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
+    expect(await screen.findByText("Coder 正在执行")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Coder 的回复" })).toBeNull();
+    expect(screen.queryByText("运行检查", { exact: false })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "查看执行详情" }));
+    expect(screen.getByText("Shell · 运行检查")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "运行详情" }));
+    fireEvent.click(screen.getByText("Coder · 失败"));
+    expect(screen.getByText("连接已断开")).toBeTruthy();
+  });
+
+  it.each([
+    ["clarification", "clarify", "Archmage 的提问", "向用户提问"],
+    ["answer", "answer", "Archmage 最终答复", "直接答复"],
+    ["blocked", "blocked", "Archmage 的阻塞说明", "报告阻塞"],
+  ])("shows the %s closing message and routing decision", async (kind, action, name, decisionLabel) => {
+    api.events.mockResolvedValue([
+      { sequence: 1, event_type: "routing.decided", payload: { sequence: 1, decision: { action, artifact_ids: [], reason: "交付检查" } } },
+      { sequence: 2, event_type: "archmage.final", payload: { kind, message: "本轮的结论正文" } },
+    ]);
+    render(<ChatHome {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
+    expect(within(await screen.findByRole("region", { name })).getByText("本轮的结论正文")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "运行详情" }));
+    const routing = screen.getByRole("region", { name: "交付与流转" });
+    expect(within(routing).getByText(decisionLabel)).toBeTruthy();
+    expect(within(routing).getByText("交付检查")).toBeTruthy();
+  });
+
+  it("keeps older Archmage reports under their author when the original result is unavailable", async () => {
+    api.snapshot.mockResolvedValue({ state: "completed", nodes: [{ id: "node-1", key: "coder", state: "succeeded" }], capabilityConfigurations: {} });
+    api.events.mockResolvedValue([
+      { sequence: 1, event_type: "archmage.progress", node_id: "node-1", attempt_id: "attempt-1", payload: { message: "历史汇报" } },
+    ]);
+    render(<ChatHome {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
+    const report = await screen.findByRole("region", { name: "Archmage 汇报 · Coder" });
+    expect(within(report).getByText("历史汇报")).toBeTruthy();
+    expect(report.querySelector(".archmage-reply-mark")).not.toBeNull();
+    expect(screen.queryByRole("region", { name: "Coder 的回复" })).toBeNull();
   });
 
   it("shows Capability and Run details inline without opening the historical workbench", async () => {
@@ -243,32 +298,39 @@ describe("chat task home", () => {
     });
     api.events.mockResolvedValue([
       { sequence: 1, event_type: "agent.progress", node_id: "node-1", attempt_id: "attempt-1", payload: { kind: "message", label: "message", text: "开始修改" } },
-      { sequence: 2, event_type: "node.succeeded", node_id: "node-1", attempt_id: "attempt-1", payload: {} },
-      { sequence: 3, event_type: "node.succeeded", node_id: "node-1", attempt_id: "attempt-2", payload: {} },
-      { sequence: 4, event_type: "archmage.progress", node_id: "node-1", attempt_id: "attempt-1", payload: { message: "导出逻辑已经修改，接下来验证生成的文件。" } },
-      { sequence: 5, event_type: "archmage.final", payload: { message: "已完成导出逻辑的修改，并验证了生成结果。" } },
+      { sequence: 2, event_type: "node.succeeded", node_id: "node-1", attempt_id: "attempt-2", payload: { result_artifact_id: "result-2" } },
+      { sequence: 3, event_type: "node.succeeded", node_id: "node-1", attempt_id: "attempt-1", payload: { result_artifact_id: "result-1" } },
+      { sequence: 4, event_type: "archmage.progress", node_id: "node-1", attempt_id: "attempt-2", payload: { message: "导出逻辑已经修改，接下来验证生成的文件。" } },
+      { sequence: 5, event_type: "routing.decided", payload: { triggerAttemptId: "attempt-2", decision: { action: "answer", artifact_ids: ["result-1"], reason: "导出结果已经验证" } } },
+      { sequence: 6, event_type: "archmage.final", payload: { message: "已完成导出逻辑的修改，并验证了生成结果。" } },
     ]);
     api.attemptResults.mockResolvedValue([
-      { nodeId: "node-1", attemptId: "attempt-2", output: { summary_markdown: "第二次执行结果" } },
-      { nodeId: "node-1", attemptId: "attempt-1", output: { summary_markdown: "第一次执行结果" }, fileChanges: [{ path: "export.py", change: "modified" }] },
+      { nodeId: "node-1", attemptId: "attempt-1", resultArtifactId: "result-1", output: { summary_markdown: "第一次提交的原始摘要" } },
+      { nodeId: "node-1", attemptId: "attempt-2", resultArtifactId: "result-2", output: { summary_markdown: "第二个 Attempt 先提交了结果" }, fileChanges: [{ path: "export.py", change: "modified" }] },
     ]);
     render(<ChatHome {...props} />);
     fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
-    await screen.findByText("导出逻辑已经修改，接下来验证生成的文件。");
-    const replies = [screen.getByRole("region", { name: "Archmage 汇报 · Coder" }), screen.getByRole("region", { name: "Coder 的回复" })];
+    const replies = await screen.findAllByRole("region", { name: "Coder 的回复" });
+    expect(replies).toHaveLength(2);
     expect(within(screen.getByRole("region", { name: "Archmage 最终答复" })).getByText("已完成导出逻辑的修改，并验证了生成结果。")).toBeTruthy();
     expect(replies[0].querySelector(".capability-avatar .lucide-compass")).not.toBeNull();
-    expect(within(replies[0]).queryByText("第一次执行结果")).toBeNull();
+    expect(within(replies[0]).getByText("第二个 Attempt 先提交了结果")).toBeTruthy();
+    expect(screen.queryByText("导出逻辑已经修改，接下来验证生成的文件。")).toBeNull();
     expect(within(replies[0]).queryByText("export.py")).toBeNull();
     const details = within(replies[0]).getByRole("button", { name: "查看执行详情" });
     fireEvent.click(details);
     expect(details.getAttribute("aria-expanded")).toBe("true");
-    expect(within(replies[0]).getByText("第一次执行结果")).toBeTruthy();
-    expect(within(replies[0]).getByText("开始修改")).toBeTruthy();
+    expect(within(replies[0]).getByText("导出逻辑已经修改，接下来验证生成的文件。")).toBeTruthy();
+    expect(within(replies[0]).getByText("导出结果已经验证")).toBeTruthy();
+    expect(within(replies[0]).getByText(/summary_markdown/)).toBeTruthy();
     expect(within(replies[0]).getByText("export.py")).toBeTruthy();
-    expect(within(replies[1]).getByText("第二次执行结果")).toBeTruthy();
+    expect(within(replies[1]).getByText("第一次提交的原始摘要")).toBeTruthy();
+    fireEvent.click(within(replies[1]).getByRole("button", { name: "查看执行详情" }));
+    expect(within(replies[1]).getByText("开始修改")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "运行详情" }));
-    expect(screen.getByText("运行工作区")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "打开工作区" })).toBeNull();
+    expect(screen.queryByText("运行工作区")).toBeNull();
+    expect(screen.getByRole("region", { name: "交付与流转" })).toBeTruthy();
     expect(props.onOpenRun).not.toHaveBeenCalled();
     fireEvent.click(within(replies[0]).getByRole("button", { name: "收起执行详情" }));
     expect(within(replies[0]).queryByText("export.py")).toBeNull();

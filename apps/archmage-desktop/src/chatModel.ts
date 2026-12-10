@@ -67,6 +67,9 @@ export type AttemptReply = {
   attemptId: string;
   state: string;
   progress: AgentProgress[];
+  commitSequence?: number;
+  report?: { sequence: number; message: string };
+  failure?: string;
   result?: AttemptResult;
 };
 
@@ -87,22 +90,36 @@ export function attemptReplies(snapshot: RunSnapshot, events: RunEvent[], result
     if (!event.node_id || !event.attempt_id || !nodes.has(event.node_id)) continue;
     const state = attemptStates[event.event_type];
     const progress = progressFromEvent(event);
-    if (!state && !progress) continue;
+    const report = event.event_type === "archmage.progress" && typeof event.payload.message === "string"
+      ? { sequence: event.sequence, message: event.payload.message } : undefined;
+    if (!state && !progress && !report) continue;
     const reply = replies.get(event.attempt_id) ?? {
       nodeId: event.node_id,
       attemptId: event.attempt_id,
       state: "running",
       progress: [],
     };
-    if (state) reply.state = state;
+    if (state) {
+      reply.state = state;
+      const reason = event.payload.reason ?? event.payload.error ?? event.payload.error_code;
+      if (state === "succeeded" || typeof event.payload.result_artifact_id === "string") {
+        reply.commitSequence = event.sequence;
+      } else if (typeof reason === "string" && reason.trim()) {
+        reply.failure = reason;
+      }
+    }
     if (progress) reply.progress.push(progress);
+    if (report) reply.report = report;
     replies.set(reply.attemptId, reply);
   }
+  const eventsCaughtUp = !(snapshot.lastEventSequence > (events.at(-1)?.sequence ?? 0));
   for (const result of results) {
     const reply = replies.get(result.attemptId);
+    // The result and snapshot are read after events and can already include a newer commit.
+    if (!eventsCaughtUp && reply?.commitSequence === undefined) continue;
     if (reply) {
       reply.result = result;
-      if (reply.state === "running") reply.state = "succeeded";
+      if (reply.state === "running" || reply.state === "ready") reply.state = "succeeded";
     } else {
       replies.set(result.attemptId, {
         nodeId: result.nodeId,
@@ -124,10 +141,14 @@ export function attemptReplies(snapshot: RunSnapshot, events: RunEvent[], result
       }
     }
   }
-  return [...replies.values()];
+  return [...replies.values()].sort((left, right) =>
+    (left.commitSequence ?? left.report?.sequence ?? Number.MAX_SAFE_INTEGER)
+      - (right.commitSequence ?? right.report?.sequence ?? Number.MAX_SAFE_INTEGER),
+  );
 }
 
 export function runStateLabel(state: string, outcome?: string | null): string {
+  if (outcome === "clarification_blocked") return "等待补充";
   if (state === "completed") return outcome === "changes_requested" ? "需要修改" : "已完成";
   return ({
     pending: "等待",

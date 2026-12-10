@@ -45,8 +45,6 @@ impl Runtime {
 
         loop {
             let current = self.snapshot(run_id)?;
-            self.report_chat_progress(&current, generation).await;
-            let current = self.snapshot(run_id)?;
             let terminal = scheduler::terminal_decision(&current.nodes);
             if matches!(
                 terminal,

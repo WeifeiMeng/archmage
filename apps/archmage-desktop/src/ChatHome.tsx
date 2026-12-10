@@ -474,7 +474,7 @@ export function ChatHome({
         followTranscript.current = isNearBottom;
         setShowJump(!isNearBottom);
       }}>
-        {chat ? <div className="chat-transcript" ref={transcript}>
+        {chat ? <div className="chat-transcript" ref={transcript} role="region" aria-label="群聊消息">
           {chat.turns.map((turn) => <ChatTurnMessage key={turn.runId} turn={turn}
             workspaceKind={chat.workspaceKind}
             onRefresh={() => void refreshHistory()} />)}

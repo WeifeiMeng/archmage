@@ -98,6 +98,27 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_routing_point(&tx, run, generation, sequence)?;
+        let chat: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_turns WHERE run_id=?1 AND released_at IS NULL)",
+            [run],
+            |row| row.get(0),
+        )?;
+        if !chat
+            && matches!(
+                decision,
+                RoutingDecision::Answer { .. } | RoutingDecision::Clarify { .. }
+            )
+        {
+            return Err(Error::Conflict);
+        }
+        let trigger: Option<String> = if sequence > 1 {
+            Some(tx.query_row(
+                "SELECT attempt_id FROM flow_deliveries WHERE run_id=?1 AND sequence=?2 AND state='completed'",
+                params![run, sequence - 1], |row| row.get(0),
+            )?)
+        } else {
+            None
+        };
         let source = evidence.first().map(|item| item.attempt.as_str());
         event(
             &tx,
@@ -105,7 +126,7 @@ impl Store {
             "routing.decided",
             None,
             source,
-            json!({"sequence": sequence, "modelVersion": model_version, "inputArtifactIds":inputs, "decision": decision}),
+            json!({"sequence": sequence, "modelVersion": model_version, "inputArtifactIds":inputs, "triggerAttemptId":trigger, "decision": decision}),
         )?;
         match decision {
             RoutingDecision::Dispatch { capability_id, .. } => {
@@ -133,7 +154,7 @@ impl Store {
                     json!({"delivery_id":id,"target":capability_id,"sequence":sequence}),
                 )?;
             }
-            RoutingDecision::Complete { .. } => {
+            RoutingDecision::Complete { .. } | RoutingDecision::Answer { .. } => {
                 let outcome = if evidence.iter().any(|item| {
                     matches!(
                         item.output["status"].as_str(),
@@ -157,10 +178,15 @@ impl Store {
                     json!({"outcome":outcome}),
                 )?;
             }
-            RoutingDecision::Blocked { reason } => {
+            RoutingDecision::Blocked { reason } | RoutingDecision::Clarify { reason, .. } => {
+                let outcome = if matches!(decision, RoutingDecision::Clarify { .. }) {
+                    "clarification_blocked"
+                } else {
+                    "routing_blocked"
+                };
                 tx.execute(
-                    "UPDATE runs SET state='blocked',outcome='routing_blocked',revision=revision+1 WHERE id=?1",
-                    [run],
+                    "UPDATE runs SET state='blocked',outcome=?2,revision=revision+1 WHERE id=?1",
+                    params![run, outcome],
                 )?;
                 event(
                     &tx,
@@ -168,9 +194,25 @@ impl Store {
                     "workflow.blocked",
                     None,
                     None,
-                    json!({"outcome":"routing_blocked","reason":reason}),
+                    json!({"outcome":outcome,"reason":reason}),
                 )?;
             }
+        }
+        let closing = match decision {
+            RoutingDecision::Answer { message, .. } => Some(("answer", message.as_str())),
+            RoutingDecision::Clarify { question, .. } => Some(("clarification", question.as_str())),
+            RoutingDecision::Blocked { reason } if chat => Some(("blocked", reason.as_str())),
+            _ => None,
+        };
+        if let Some((kind, message)) = closing {
+            event(
+                &tx,
+                run,
+                "archmage.final",
+                None,
+                None,
+                json!({"kind":kind,"message":message.trim()}),
+            )?;
         }
         tx.commit()?;
         Ok(())

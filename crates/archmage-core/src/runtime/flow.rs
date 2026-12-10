@@ -39,8 +39,6 @@ impl Runtime {
 
         loop {
             let run = self.snapshot(run_id)?;
-            self.report_chat_progress(&run, generation).await;
-            let run = self.snapshot(run_id)?;
             if matches!(run.state.as_str(), "completed" | "blocked") {
                 return Ok(run);
             }

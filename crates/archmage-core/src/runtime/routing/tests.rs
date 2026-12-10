@@ -118,19 +118,14 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
     let server = tokio::spawn(async move {
         for (index, (target, expected)) in [
             (route_first.as_str(), None),
-            ("report", Some("completed")),
             ("tester", Some("completed")),
-            ("report", Some("failed")),
             ("coder", Some("failed")),
-            ("report", Some("implemented")),
             ("tester", Some("implemented")),
-            ("report", Some("passed")),
-            ("complete", Some("passed")),
-            ("final", Some("passed")),
+            ("answer", Some("passed")),
             ("coder", None),
-            ("report", Some("implemented")),
-            ("complete", Some("implemented")),
-            ("final", Some("implemented")),
+            ("answer", Some("implemented")),
+            ("clarify", None),
+            ("blocked", None),
         ]
         .into_iter()
         .enumerate()
@@ -152,34 +147,27 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
             let message: Value = serde_json::from_slice(&payload).unwrap();
             let input: Value =
                 serde_json::from_str(message["messages"][1]["content"].as_str().unwrap()).unwrap();
-            let branch_question = index >= 10;
+            let branch_question = (5..7).contains(&index);
             assert_eq!(
                 input["task"],
-                if branch_question {
-                    "Which branch is checked out?"
-                } else {
-                    "Verify and fix the defect"
+                match index {
+                    5 | 6 => "Which branch is checked out?",
+                    7 => "Publish to the target endpoint",
+                    8 => "Use staging",
+                    _ => "Verify and fix the defect",
                 }
             );
-            let system = message["messages"][0]["content"].as_str().unwrap();
-            if target == "final" {
-                assert!(system.contains("final answer"));
-                assert_eq!(input["state"], "completed");
-                assert_eq!(input["verified_deliveries"][0]["status"], expected.unwrap());
-                let answer = if branch_question {
-                    "The worktree is in detached HEAD at 191bd2e. feat/professors points to the same commit."
-                } else {
-                    "The defect was fixed and the retest passed."
-                };
-                let content = json!({"message":answer}).to_string();
-                let response =
-                    json!({"choices":[{"finish_reason":"stop","message":{"content":content}}]})
-                        .to_string();
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
-                continue;
+            if index == 8 {
+                assert!(
+                    input["previous_result"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Which endpoint should I use?")
+                );
             }
-            if branch_question && target == "complete" {
-                assert!(system.contains("MUST choose complete"));
+            let system = message["messages"][0]["content"].as_str().unwrap();
+            if branch_question && target == "answer" {
+                assert!(system.contains("answer"));
                 assert!(
                     input["deliveries"][0]["summary"]
                         .as_str()
@@ -194,24 +182,8 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
                         .any(|member| member["capability_id"] == "reviewer")
                 );
             }
-            if target == "report" {
-                assert_eq!(input["reported_status"], expected.unwrap());
-                assert!(!input["summary"].as_str().unwrap().is_empty());
-                let answer = json!({"message": "Here is the progress on the requested defect."});
-                let response = if expected == Some("failed") {
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
-                } else {
-                    let body = json!({"choices":[{"finish_reason":"stop","message":{"content":answer.to_string()}}]}).to_string();
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                };
-                stream.write_all(response.as_bytes()).await.unwrap();
-                continue;
-            }
             assert!(
-                branch_question
+                index >= 5
                     || input["members"].as_array().unwrap().iter().any(|member| {
                         member["capability_id"] == route_first
                             && member["description"]
@@ -227,10 +199,20 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
                 assert_eq!(input["deliveries"], json!([]));
                 vec![]
             };
-            let decision = if target == "complete" {
-                json!({"action":"complete","artifact_ids":evidence,"reason":"Verified the fix"})
-            } else {
-                json!({"action":"dispatch","capability_id":target,"artifact_ids":evidence,"reason":"Next step"})
+            let decision = match target {
+                "answer" => json!({
+                    "action":"answer", "artifact_ids":evidence, "reason":"The evidence answers the task",
+                    "message": if branch_question { "The worktree is in detached HEAD at 191bd2e." } else { "The defect was fixed and the retest passed." }
+                }),
+                "clarify" => {
+                    json!({"action":"clarify","reason":"The user must choose the destination","question":"Which endpoint should I use?"})
+                }
+                "blocked" => {
+                    json!({"action":"blocked","reason":"The Team cannot publish to staging"})
+                }
+                _ => {
+                    json!({"action":"dispatch","capability_id":target,"artifact_ids":evidence,"reason":"Next step"})
+                }
             };
             let response = json!({"choices":[{"finish_reason":"stop","message":{"content":decision.to_string()}}]}).to_string();
             stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
@@ -280,23 +262,22 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
     );
     assert!(folder.join("fixed").is_file());
     let events = runtime.events(&result.id, 0).unwrap();
-    let reports = events
-        .iter()
-        .filter(|event| event.event_type == "archmage.progress")
-        .collect::<Vec<_>>();
-    assert_eq!(reports.len(), 4);
-    assert_eq!(
-        reports[0].payload["message"],
-        "Here is the progress on the requested defect."
-    );
     assert!(
-        reports[1].payload["message"]
-            .as_str()
-            .unwrap()
-            .contains("验证未通过")
+        events
+            .iter()
+            .all(|event| event.event_type != "archmage.progress")
     );
-    assert_eq!(reports[0].attempt_id, result.flow_deliveries[0].attempt_id);
-
+    let decisions = events
+        .iter()
+        .filter(|event| event.event_type == "routing.decided")
+        .collect::<Vec<_>>();
+    assert!(decisions[0].payload["triggerAttemptId"].is_null());
+    for (decision, reply) in decisions[1..].iter().zip(&result.flow_deliveries) {
+        assert_eq!(
+            decision.payload["triggerAttemptId"].as_str(),
+            reply.attempt_id.as_deref()
+        );
+    }
     assert_eq!(
         runtime
             .events(&result.id, 0)
@@ -334,6 +315,9 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
         })
         .await
         .unwrap();
+    let ChatSubmitResult::Accepted { chat_id, .. } = branch_turn.result else {
+        panic!("expected accepted branch task")
+    };
     let branch_run = runtime
         .run_chat_to_terminal(branch_turn.prepared.unwrap())
         .await
@@ -366,6 +350,62 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
             .unwrap()
             .starts_with("The worktree is in detached HEAD")
     );
+    let follow_up = |goal: &str, parent_run_id: String| ChatTurnRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        chat_id: Some(chat_id.clone()),
+        project_id: None,
+        folder: None,
+        goal: goal.to_owned(),
+        team_id: fixed_team.id.clone(),
+        target_branch: None,
+        parent_run_id: Some(parent_run_id),
+        confirmation: None,
+    };
+    let turn = runtime
+        .submit_chat_turn(follow_up("Publish to the target endpoint", branch_run.id))
+        .await
+        .unwrap();
+    let waiting = turn.prepared.as_ref().unwrap().run_id.clone();
+    assert!(
+        runtime
+            .submit_chat_turn(follow_up("Use staging", waiting.clone()))
+            .await
+            .is_err()
+    );
+    let question = runtime
+        .run_chat_to_terminal(turn.prepared.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(question.state, "blocked");
+    assert!(question.flow_deliveries.is_empty());
+    let question_event = runtime
+        .events(&waiting, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_type == "archmage.final")
+        .unwrap();
+    assert_eq!(question_event.payload["kind"], "clarification");
+    assert_eq!(
+        question_event.payload["message"],
+        "Which endpoint should I use?"
+    );
+    let next = runtime
+        .submit_chat_turn(follow_up("Use staging", waiting.clone()))
+        .await
+        .unwrap();
+    let blocked = runtime
+        .run_chat_to_terminal(next.prepared.unwrap())
+        .await
+        .unwrap();
+    assert_ne!(blocked.id, waiting);
+    assert_eq!(blocked.workspace, question.workspace);
+    let block_event = runtime
+        .events(&blocked.id, 0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_type == "archmage.final")
+        .unwrap();
+    assert_eq!(block_event.payload["kind"], "blocked");
     server.await.unwrap();
 }
 

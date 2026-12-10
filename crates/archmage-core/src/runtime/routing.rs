@@ -58,8 +58,6 @@ impl Runtime {
     async fn run_routing_loop(&self, run_id: &str, generation: i64) -> Result<RunSnapshot> {
         loop {
             let run = self.snapshot(run_id)?;
-            self.report_chat_progress(&run, generation).await;
-            let run = self.snapshot(run_id)?;
             match run.state.as_str() {
                 "completed" | "blocked" | "cancelled" => return Ok(run),
                 "running" => {}
@@ -81,6 +79,7 @@ impl Runtime {
         let model = run.routing_model.as_ref().ok_or(Error::Conflict)?;
         let sequence = i64::try_from(run.flow_deliveries.len()).map_err(|_| Error::Conflict)? + 1;
         let mut store = self.store()?;
+        let chat = store.chat_for_run(&run.id)?.is_some();
         store.begin_routing(&run.id, generation, sequence)?;
         let artifacts = ArtifactStore::open(&self.config.data_root.join("artifacts"))?;
         let records = store.routing_artifacts(&run.id)?;
@@ -128,8 +127,18 @@ impl Runtime {
         let settings = self.routing_model_settings();
         let mut retried = false;
         let mut decision = loop {
-            match settings.decide(model, &input).await {
-                Ok(decision) if validate_decision(&input, &decision) => break decision,
+            let decision = if chat {
+                settings.decide_chat(model, &input).await
+            } else {
+                settings.decide(model, &input).await
+            };
+            match decision {
+                Ok(decision)
+                    if decision_matches_channel(chat, &decision)
+                        && validate_decision(&input, &decision) =>
+                {
+                    break decision;
+                }
                 Ok(_) if !retried => {}
                 Ok(_) => {
                     return Err(Error::Preflight(
@@ -150,8 +159,9 @@ impl Runtime {
         }
         let evidence = match &decision {
             RoutingDecision::Dispatch { artifact_ids, .. }
-            | RoutingDecision::Complete { artifact_ids, .. } => artifact_ids.as_slice(),
-            RoutingDecision::Blocked { .. } => &[],
+            | RoutingDecision::Complete { artifact_ids, .. }
+            | RoutingDecision::Answer { artifact_ids, .. } => artifact_ids.as_slice(),
+            RoutingDecision::Blocked { .. } | RoutingDecision::Clarify { .. } => &[],
         };
         let evidence = evidence
             .iter()
@@ -202,6 +212,10 @@ fn summarize_previous(value: &Value) -> String {
         value["state"].as_str().unwrap_or_default(),
         value["outcome"].as_str().unwrap_or_default(),
     );
+    if let Some(question) = value["clarification"].as_str() {
+        text.push_str("\nArchmage's question for the user: ");
+        text.extend(question.chars().take(800));
+    }
     if let Some(results) = value["results"].as_array() {
         for item in results.iter().rev().take(4) {
             let label = item["capability"].as_str().unwrap_or_default();
@@ -228,6 +242,14 @@ pub(super) fn summarize_delivery(output: &Value) -> (String, String) {
     (status, summary)
 }
 
+fn decision_matches_channel(chat: bool, decision: &RoutingDecision) -> bool {
+    match decision {
+        RoutingDecision::Answer { .. } | RoutingDecision::Clarify { .. } => chat,
+        RoutingDecision::Complete { .. } => !chat,
+        _ => true,
+    }
+}
+
 fn validate_decision(input: &RoutingInput, decision: &RoutingDecision) -> bool {
     let (artifact_ids, require_evidence) = match decision {
         RoutingDecision::Dispatch {
@@ -242,8 +264,9 @@ fn validate_decision(input: &RoutingInput, decision: &RoutingDecision) -> bool {
         {
             (artifact_ids, false)
         }
-        RoutingDecision::Complete { artifact_ids, .. } => (artifact_ids, true),
-        RoutingDecision::Blocked { .. } => return true,
+        RoutingDecision::Complete { artifact_ids, .. }
+        | RoutingDecision::Answer { artifact_ids, .. } => (artifact_ids, true),
+        RoutingDecision::Blocked { .. } | RoutingDecision::Clarify { .. } => return true,
         _ => return false,
     };
     if artifact_ids.len() > 4 || (require_evidence && artifact_ids.is_empty()) {

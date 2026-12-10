@@ -78,6 +78,8 @@ struct Continuation {
     outcome: Option<String>,
     team: Option<PreviousTeam>,
     workspace_snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clarification: Option<String>,
     results: Vec<PreviousResult>,
 }
 
@@ -207,7 +209,7 @@ impl Runtime {
         let mut request = RunRequest::new(&folder, input.goal.clone())?.with_team(&input.team_id);
         request.target_branch = input.target_branch.clone();
         let mut team = self.resolve_team(&request)?;
-        if team.graph.mode == crate::team::TeamMode::Flow
+        if team.graph.mode != crate::team::TeamMode::Routed
             && self
                 .routing_model_settings()
                 .current()
@@ -256,12 +258,14 @@ impl Runtime {
             store.ensure_workspace_idle(&chat.workspace_path)?;
             let before = self.chat_workspace_snapshot(&store, &head.run_id)?;
             let start = snapshot_id(&before)?.to_owned();
+            let can_continue =
+                head.state == "completed" || store.chat_clarification(&head.run_id)?.is_some();
             let needs_confirmation =
-                head.state != "completed" || head.end_snapshot_id.as_deref() != Some(&start);
+                !can_continue || head.end_snapshot_id.as_deref() != Some(&start);
             if needs_confirmation {
                 let token = digest(&json!([&request_hash, &head.run_id, &head.state, &start]));
                 if confirmation.as_deref() != Some(&token) {
-                    let reason = if head.state != "completed" {
+                    let reason = if !can_continue {
                         "上一轮未正常完成。是否基于当前文件继续？"
                     } else {
                         "工作区与上一轮结束时的记录不同。是否基于当前文件继续？"
@@ -496,66 +500,10 @@ impl Runtime {
                 revision: team.revision,
             }),
             workspace_snapshot_id: start.into(),
+            clarification: store.chat_clarification(parent)?,
             results,
         })
         .map_err(json_error)
-    }
-
-    pub(super) async fn report_chat_progress(&self, run: &super::RunSnapshot, generation: i64) {
-        let Ok(store) = self.store() else { return };
-        if !matches!(store.chat_for_run(&run.id), Ok(Some(_))) {
-            return;
-        }
-        let settings = self.routing_model_settings();
-        let Some(model) = run
-            .routing_model
-            .clone()
-            .or_else(|| settings.current().ok().flatten())
-        else {
-            return;
-        };
-        let Ok(results) = store.unreported_chat_results(&run.id) else {
-            return;
-        };
-        drop(store);
-
-        for result in results {
-            let name = run
-                .capability_configurations
-                .get(&result.capability)
-                .map_or(result.capability.as_str(), |item| {
-                    item.display_name.as_str()
-                });
-            let (status, summary) = super::routing::summarize_delivery(&result.output);
-            let details: String = ["details_markdown", "design_markdown"]
-                .iter()
-                .filter_map(|field| result.output[field].as_str())
-                .flat_map(str::chars)
-                .take(900)
-                .collect();
-            let input = json!({
-                "task": run.goal.chars().take(3000).collect::<String>(),
-                "capability": name,
-                "reported_status": status,
-                "summary": summary,
-                "details": details,
-            });
-            let message = settings
-                .summarize_progress(&model, &input)
-                .await
-                .unwrap_or_else(|_| {
-                    let state = match status.as_str() {
-                        "failed" => "验证未通过",
-                        "blocked" => "遇到阻塞",
-                        "changes_requested" => "建议继续修改",
-                        _ => "已提交本阶段结果",
-                    };
-                    format!("{name}：{state}。可展开查看交付。")
-                });
-            if let Ok(mut store) = self.store() {
-                let _ = store.record_archmage_progress(&run.id, generation, &result, &message);
-            }
-        }
     }
 
     async fn answer_chat_turn(&self, run_id: &str) -> Result<()> {
@@ -700,7 +648,7 @@ impl Runtime {
         Ok(Some(json!({
             "runId":continuation.run_id, "goal":continuation.goal.chars().take(4000).collect::<String>(),
             "state":continuation.state, "outcome":continuation.outcome, "team":continuation.team,
-            "workspaceSnapshotId":continuation.workspace_snapshot_id, "results":results,
+            "workspaceSnapshotId":continuation.workspace_snapshot_id, "results":results, "clarification":continuation.clarification,
         })))
     }
 

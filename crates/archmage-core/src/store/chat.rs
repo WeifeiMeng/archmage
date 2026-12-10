@@ -458,50 +458,17 @@ impl Store {
             .collect()
     }
 
-    pub(crate) fn unreported_chat_results(&self, run: &str) -> Result<Vec<ChatAttemptResult>> {
-        let results = self.run_attempt_results(run)?;
-        let mut query = self.db.prepare(
-            "SELECT attempt_id FROM events WHERE run_id=?1 AND event_type='archmage.progress'",
-        )?;
-        let reported = query
-            .query_map([run], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-        Ok(results
-            .into_iter()
-            .filter(|result| !reported.contains(&result.attempt_id))
-            .collect())
-    }
-
-    pub(crate) fn record_archmage_progress(
-        &mut self,
-        run: &str,
-        generation: i64,
-        result: &ChatAttemptResult,
-        message: &str,
-    ) -> Result<()> {
-        let tx = self
+    pub(crate) fn chat_clarification(&self, run: &str) -> Result<Option<String>> {
+        Ok(self
             .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let active: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs r JOIN chat_turns t ON t.run_id=r.id
-               WHERE r.id=?1 AND r.owner_generation=?2 AND t.released_at IS NULL
-               AND r.state IN ('running','completed','blocked'))
-             AND NOT EXISTS(SELECT 1 FROM control_requests WHERE run_id=?1 AND kind='cancel' AND state='requested')
-             AND NOT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND attempt_id=?3 AND event_type='archmage.progress')",
-            params![run, generation, result.attempt_id], |row| row.get(0),
-        )?;
-        if active {
-            event(
-                &tx,
-                run,
-                "archmage.progress",
-                Some(&result.node_id),
-                Some(&result.attempt_id),
-                json!({"message":message,"artifact_id":result.result_artifact_id}),
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+            .query_row(
+                "SELECT json_extract(payload_json,'$.message') FROM events
+             WHERE run_id=?1 AND event_type='archmage.final'
+               AND json_extract(payload_json,'$.kind')='clarification'",
+                [run],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub(crate) fn record_archmage_final(&mut self, run: &str, message: &str) -> Result<()> {
