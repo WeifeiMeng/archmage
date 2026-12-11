@@ -43,6 +43,18 @@ pub struct ProvisionedWorkspace {
     pub state: ProvisionState,
 }
 
+pub(crate) fn checked_out_branch(directory: &Path) -> Option<String> {
+    git::text(
+        directory,
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--abbrev-ref"),
+            OsStr::new("HEAD"),
+        ],
+    )
+    .ok()
+}
+
 pub fn inspect_repository(path: &Path) -> Result<GitRepository> {
     let requested = fs::canonicalize(path)?;
     let root_text = git::text(

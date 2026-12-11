@@ -21,14 +21,29 @@ fn configuration_version_preserves_earlier_credentials() {
     assert_eq!(first.credential_ref, reused.credential_ref);
     assert_ne!(first.credential_ref, updated.credential_ref);
     assert_eq!(store.current().unwrap(), Some(updated.clone()));
+    let reopened = RoutingConfigStore::new_for_test(temp.path());
     assert_eq!(
-        store.credential(&first.credential_ref).unwrap(),
+        reopened.credential(&first.credential_ref).unwrap(),
         "first-key"
     );
     assert_eq!(
-        store.credential(&updated.credential_ref).unwrap(),
+        reopened.credential(&updated.credential_ref).unwrap(),
         "updated-key"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp.path().join("routing-credentials");
+        let credential = root.join(&updated.credential_ref);
+        assert_eq!(
+            fs::metadata(root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(credential).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let settings = std::fs::read_to_string(store.settings_path()).unwrap();
     assert!(!settings.contains("first-key"));
     assert!(!settings.contains("updated-key"));
@@ -42,6 +57,34 @@ fn configuration_version_preserves_earlier_credentials() {
             .save(DEEPSEEK_BASE_URL, "invalid model id", None)
             .is_err()
     );
+}
+
+#[test]
+fn legacy_settings_keep_the_endpoint_and_require_reentering_the_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = RoutingConfigStore::new_for_test(temp.path());
+    let legacy = RoutingConfigRef {
+        version: Uuid::new_v4().to_string(),
+        base_url: format!("{DEEPSEEK_BASE_URL}/"),
+        model: DEFAULT_ROUTING_MODEL.to_owned(),
+        credential_ref: Uuid::new_v4().to_string(),
+        verified_at: Some(1),
+    };
+    fs::write(store.settings_path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(store.current().unwrap(), Some(legacy.clone()));
+    assert!(
+        store
+            .validate(&legacy)
+            .unwrap_err()
+            .to_string()
+            .contains("re-enter")
+    );
+    assert!(store.save(&legacy.base_url, &legacy.model, None).is_err());
+    let replaced = store
+        .save(&legacy.base_url, &legacy.model, Some("replacement"))
+        .unwrap();
+    assert_ne!(replaced.credential_ref, legacy.credential_ref);
+    store.validate(&replaced).unwrap();
 }
 
 #[test]
@@ -71,7 +114,9 @@ fn bounded_response_strictly_rejects_extra_fields_and_incomplete_output() {
         json!({"action":"complete", "artifact_ids":[], "reason":"Too soon"}),
         "length",
     );
-    assert!(parse_response(&incomplete).unwrap_err().is_retryable());
+    let incomplete = parse_response(&incomplete).unwrap_err();
+    assert!(incomplete.is_retryable());
+    assert!(incomplete.to_string().contains("did not finish"));
 
     let excessive = response(
         json!({"action":"blocked", "reason":"中".repeat(400)}),
@@ -83,6 +128,7 @@ fn bounded_response_strictly_rejects_extra_fields_and_incomplete_output() {
 #[test]
 fn input_budget_keeps_task_and_newest_deliveries_for_validation() {
     let input = RoutingInput {
+        runtime_facts: BTreeMap::new(),
         task: "a".repeat(MAX_INPUT_BYTES - 2200),
         members: vec![RoutingMember {
             capability_id: "reviewer".into(),

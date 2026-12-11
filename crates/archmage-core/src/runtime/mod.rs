@@ -518,7 +518,7 @@ impl Runtime {
                     agent_instance_id: instance.id,
                     display_name: instance.display_name,
                     provider_kind: instance.provider_kind,
-                    executable_path: instance.executable_path,
+                    executable_path: instance.executable_path.or(instance.detected_path),
                     provider_route: instance.provider_route,
                     model: instance.model,
                     discovered_version: instance.discovered_version,

@@ -9,6 +9,17 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke: vi.fn() })
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe("Archmage LLM settings", () => {
+  it("keeps the previous endpoint and model when the API key must be re-entered", async () => {
+    const current = { endpoint: "https://api.deepseek.com/v1/", model: "deepseek-flash", hasApiKey: false, verifiedAt: 1796515200 };
+    vi.spyOn(api, "archmageLlmGet").mockResolvedValue(current);
+    render(<ArchmageLlmSettings />);
+    expect(await screen.findByText(/请重新输入 API Key/)).toBeTruthy();
+    expect(screen.getByLabelText<HTMLInputElement>("服务地址").value).toBe(current.endpoint);
+    expect(screen.getByLabelText<HTMLInputElement>("模型名称").value).toBe(current.model);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "测试连接" }).disabled).toBe(true);
+    expect(screen.queryByText("连接已验证")).toBeNull();
+  });
+
   it("tests draft model settings, preserves the stored key, and clears a replacement key after saving", async () => {
     const current = { endpoint: "https://api.deepseek.com", model: "deepseek-flash", hasApiKey: true };
     vi.spyOn(api, "archmageLlmGet").mockResolvedValue(current);

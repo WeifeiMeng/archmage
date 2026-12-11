@@ -6,6 +6,10 @@ pub enum Error {
     Conflict,
     #[error("preflight_failed: {0}")]
     Preflight(String),
+    #[error("{}", CODEX_USAGE_LIMIT_REASON)]
+    CodexUsageLimit,
+    #[error("Routing model: {0}")]
+    Routing(#[from] crate::routing::RoutingError),
     #[error("spawn_failed: {0}")]
     Spawn(String),
     #[error("timed_out")]
@@ -19,4 +23,7 @@ pub enum Error {
     #[error("{0} is not implemented in this batch")]
     NotImplemented(&'static str),
 }
+pub(crate) const CODEX_USAGE_LIMIT_CODE: &str = "codex_usage_limit";
+pub(crate) const CODEX_USAGE_LIMIT_REASON: &str = "Codex 用量已达到上限。";
+
 pub type Result<T> = std::result::Result<T, Error>;

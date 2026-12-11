@@ -23,11 +23,18 @@ export type ArchmageLlmInput = { endpoint: string; model: string; apiKey?: strin
 export type TeamLoadState = "loading" | "ready" | "failed";
 export type AppView = "runs" | "agents" | "capabilities" | "teams" | "settings" | "archmage-llm";
 
+export type SupportedAgentProvider = Extract<ProviderKind, "codex" | "deepseek_harness" | "qoder">;
+export type AgentOnboardingProgress = {
+  providerKind: SupportedAgentProvider;
+  stage: "detecting" | "installing" | "verifying";
+};
+
 export type AgentInstallGuidance = {
   providerKind: ProviderKind;
   platform: string;
   architecture: string;
   supported: boolean;
+  automaticInstall?: boolean;
   detected: boolean;
   prerequisite: string | null;
   command: string | null;
@@ -68,6 +75,9 @@ export type AgentInstance = {
   lastVerifiedAt: string | null;
   lastError: string | null;
   verificationThreadId: string | null;
+  hasSavedCredential?: boolean;
+  detectedPath?: string | null;
+  installationSource?: "local" | "archmage" | null;
 };
 
 export type AgentInstanceInput = Pick<

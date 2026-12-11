@@ -361,7 +361,7 @@ fn schema_eight_upgrade_keeps_existing_agent_bindings() {
         )
         .unwrap();
     let upgraded = Store::open(&path).unwrap();
-    assert_eq!(upgraded.schema_version().unwrap(), 23);
+    assert_eq!(upgraded.schema_version().unwrap(), 24);
     assert_eq!(upgraded.capability_configurations().unwrap().len(), 4);
     assert_eq!(
         upgraded.capability_bindings().unwrap()[0].agent_instance_id,

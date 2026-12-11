@@ -1,7 +1,8 @@
-use super::{FrozenRunDefinition, RunRequest, Runtime, control::RunOwnerLock};
+use super::{FrozenRunDefinition, RunRequest, RunSnapshot, Runtime, control::RunOwnerLock};
 use crate::{
     artifact::ArtifactStore,
     error::{Error, Result},
+    event::Event,
     process::{cancel_process_blocking, identity_is_alive},
     store::{
         Store,
@@ -519,6 +520,10 @@ impl Runtime {
         {
             return Ok(());
         }
+        if run.state == "failed" {
+            let message = describe_run(&run, &events);
+            return self.store()?.record_archmage_final(run_id, &message);
+        }
         let decisive = events
             .iter()
             .rev()
@@ -785,6 +790,59 @@ impl Runtime {
         self.finish_chat_execution(run, None)?;
         Ok(false)
     }
+}
+
+/// Describe scheduler facts without inferring failure causes from Agent reports.
+pub(super) fn describe_run(run: &RunSnapshot, events: &[Event]) -> String {
+    let status = match run.state.as_str() {
+        "failed" => "运行失败。",
+        "blocked" => "运行已阻塞。",
+        "completed" => "运行已结束。",
+        "cancelled" => "运行已取消。",
+        "interrupted" => "运行已中断。",
+        _ => "运行尚未结束。",
+    };
+    let mut message = status.to_owned();
+    if let Some(delivery) = run.flow_deliveries.last() {
+        let target = run
+            .capability_configurations
+            .get(&delivery.target)
+            .map_or(delivery.target.as_str(), |capability| {
+                capability.display_name.as_str()
+            });
+        let started = delivery.attempt_id.as_ref().is_some_and(|attempt| {
+            events.iter().any(|event| {
+                event.event_type == "node.started" && event.attempt_id.as_ref() == Some(attempt)
+            })
+        });
+        message.push_str(&format!("第 {} 步已分派给 {target}。", delivery.sequence));
+        if started {
+            message.push_str("该次执行已启动。");
+        }
+        if delivery.state == "completed" {
+            message.push_str("该次执行已交付结果。");
+        }
+    } else if events
+        .iter()
+        .any(|event| event.event_type == "routing.started")
+    {
+        message.push_str("首轮路由结束时尚未分派 Agent。");
+    }
+
+    if let Some(failure) = events.iter().rev().find(|event| {
+        matches!(
+            event.event_type.as_str(),
+            "workflow.failed" | "workflow.blocked"
+        )
+    }) {
+        if let Some(reason) = failure.payload["reason"]
+            .as_str()
+            .or_else(|| failure.payload["error_code"].as_str())
+        {
+            message.push_str(&format!("原因：{reason}"));
+        }
+    }
+    message
 }
 
 fn accepted(chat_id: String, run_id: String, prepared: Option<PreparedChatRun>) -> ChatSubmission {

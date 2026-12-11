@@ -1,6 +1,6 @@
 use super::{Attempt, AttemptOutcome, Store};
 use crate::context::ContextSnapshot;
-use crate::error::{Error, Result};
+use crate::error::{CODEX_USAGE_LIMIT_CODE, CODEX_USAGE_LIMIT_REASON, Error, Result};
 use crate::process::ProcessIdentity;
 use crate::provider::progress::ProviderProgress;
 use rusqlite::{Transaction, TransactionBehavior, params};
@@ -11,6 +11,14 @@ fn changed(rows: usize) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Conflict)
+    }
+}
+
+pub(crate) fn failure_payload(code: Option<&str>) -> Value {
+    if code == Some(CODEX_USAGE_LIMIT_CODE) {
+        json!({"error_code":code,"reason":CODEX_USAGE_LIMIT_REASON})
+    } else {
+        json!({"error_code":code})
     }
 }
 pub(crate) fn event(
@@ -217,13 +225,15 @@ impl Store {
             "UPDATE node_runs SET state=?2,revision=revision+1 WHERE id=?1 AND state='running'",
             params![node, state],
         )?)?;
+        let mut payload = failure_payload(error.as_deref());
+        payload["owner_generation"] = json!(generation);
         event(
             &tx,
             &run,
             &format!("node.{state}"),
             Some(&node),
             Some(id),
-            json!({"error_code":error,"owner_generation":generation}),
+            payload,
         )?;
         tx.commit()?;
         Ok(())
@@ -426,7 +436,7 @@ impl Store {
             "workflow.failed",
             None,
             None,
-            json!({"error_code":code}),
+            failure_payload(Some(code)),
         )?;
         tx.commit()?;
         Ok(())
@@ -509,7 +519,7 @@ impl Store {
             &format!("node.{state}"),
             Some(&node),
             Some(id),
-            json!({"error_code":error}),
+            failure_payload(error.as_deref()),
         )?;
         tx.commit()?;
         Ok(())

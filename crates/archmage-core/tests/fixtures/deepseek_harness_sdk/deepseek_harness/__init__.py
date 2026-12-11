@@ -36,6 +36,8 @@ class Session:
         _record("run", sessionId=self.id, prompt=prompt)
         if os.environ.get("FAKE_DSH_MODE") == "error":
             raise RuntimeError("fake sdk failure")
+        if os.environ.get("FAKE_DSH_MODE") == "auth-error":
+            return RunResult(self.id, "HTTP 401: invalid API key " + os.environ["DEEPSEEK_API_KEY"], "error")
         text = "x" * 8192 if os.environ.get("FAKE_DSH_MODE") == "oversize" else '{"ok":true}'
         reason = "error" if os.environ.get("FAKE_DSH_MODE") == "finish-error" else "completed"
         return RunResult(self.id, text, reason)

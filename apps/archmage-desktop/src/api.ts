@@ -5,6 +5,7 @@ import type {
   AgentInstanceInput,
   AgentInstallGuidance,
   AgentManagementSnapshot,
+  AgentOnboardingProgress,
   ArchmageLlmInput,
   ArchmageLlmView,
   CapabilityConfiguration,
@@ -18,12 +19,21 @@ import type {
   RunSummary,
   Team,
   TeamGraph,
+  SupportedAgentProvider,
 } from "./model";
 
 export const api = {
   doctor: (online = false) => invoke<Record<string, unknown>>("doctor", { online }),
   listAgentInstallGuidance: () =>
     invoke<AgentInstallGuidance[]>("list_agent_install_guidance"),
+  onboardAgent: (providerKind: SupportedAgentProvider, install: boolean, force: boolean) =>
+    invoke<AgentManagementSnapshot>("onboard_agent", { providerKind, install, force }),
+  cancelAgentOnboarding: (providerKind: SupportedAgentProvider) =>
+    invoke<void>("cancel_agent_onboarding", { providerKind }),
+  authenticateAgent: (agentInstanceId: string, credential?: string) =>
+    invoke<AgentManagementSnapshot>("authenticate_agent", { agentInstanceId, credential }),
+  listenAgentOnboardingProgress: (callback: (progress: AgentOnboardingProgress) => void) =>
+    listen<AgentOnboardingProgress>("agent-onboarding-progress", ({ payload }) => callback(payload)),
   getAgentManagement: () =>
     invoke<AgentManagementSnapshot>("get_agent_management"),
   saveAgentInstance: (input: AgentInstanceInput) =>

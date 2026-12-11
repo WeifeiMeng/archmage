@@ -1,4 +1,5 @@
 use crate::{
+    agent::{ProviderKind, credentials},
     error::{Error, Result},
     process::{OwnedPipedProcess, ProcessIdentity, capture, spawn_owned_piped},
     provider::{codex::find_executable, executor::ProviderOutcome},
@@ -188,9 +189,15 @@ impl DeepseekHarnessSidecar {
         };
         if ready.op != "ready" || ready.session_id.as_deref() != Some(&config.session_id) {
             let _ = process.cancel(Duration::from_secs(1)).await;
-            return Err(Error::Preflight(
-                "DeepSeek Harness bridge returned an invalid ready frame".into(),
-            ));
+            let secret = credentials::secret(&config.environment, ProviderKind::DeepseekHarness);
+            let message = ready
+                .message
+                .as_deref()
+                .map(|message| credentials::redact_message(message, secret))
+                .unwrap_or_else(|| {
+                    "DeepSeek Harness bridge returned an invalid ready frame".into()
+                });
+            return Err(Error::Preflight(message));
         }
         let stderr_path = config.diagnostics_dir.join("stderr.log");
         Ok(Self {
@@ -240,12 +247,15 @@ impl DeepseekHarnessSidecar {
             self.config.max_line_bytes,
         )
         .await?;
+        let secret = credentials::secret(&self.config.environment, ProviderKind::DeepseekHarness);
         if response.op == "error" {
-            return Err(Error::Preflight(
+            return Err(Error::Preflight(credentials::redact_message(
                 response
                     .message
-                    .unwrap_or_else(|| "DeepSeek Harness bridge failed".into()),
-            ));
+                    .as_deref()
+                    .unwrap_or("DeepSeek Harness bridge failed"),
+                secret,
+            )));
         }
         if response.op != "result"
             || response.id.as_deref() != Some(id)
@@ -263,6 +273,7 @@ impl DeepseekHarnessSidecar {
                 "DeepSeek Harness result limit exceeded".into(),
             ));
         }
+        let text = credentials::redact_message(&text, secret);
         let result: serde_json::Value = serde_json::from_str(&text)
             .map_err(|_| Error::Preflight("invalid DeepSeek Harness result JSON".into()))?;
         if !result.is_object() {
@@ -302,7 +313,8 @@ impl DeepseekHarnessSidecar {
             ));
         }
         let (status, stderr) = self.process.wait().await?;
-        write_private(&self.stderr_path, &stderr)?;
+        let secret = credentials::secret(&self.config.environment, ProviderKind::DeepseekHarness);
+        write_private(&self.stderr_path, &credentials::redact(&stderr, secret))?;
         if status.success() {
             Ok(())
         } else {

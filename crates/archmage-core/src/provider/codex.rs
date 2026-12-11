@@ -1,9 +1,14 @@
 use crate::{
+    agent::{
+        ProviderKind,
+        credentials::{self, DiagnosticRedactor},
+    },
     error::{Error, Result},
-    process::{ProcessIdentity, Stream, capture, capture_observed, capture_observed_with_identity},
+    process::{ProcessIdentity, Stream, capture, capture_observed_with_identity_env},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     io::{Read, Write},
@@ -79,6 +84,7 @@ pub struct CodexInvocation {
     pub max_stream_bytes: usize,
     pub max_result_bytes: usize,
     pub extra_args: Vec<OsString>,
+    pub(crate) environment: BTreeMap<OsString, OsString>,
 }
 
 impl CodexInvocation {
@@ -102,6 +108,7 @@ impl CodexInvocation {
             max_stream_bytes: 128 * 1024 * 1024,
             max_result_bytes: 8 * 1024 * 1024,
             extra_args: Vec::new(),
+            environment: BTreeMap::new(),
         }
     }
 
@@ -200,19 +207,26 @@ pub(crate) async fn invoke_with_binary(
     let mut decoder = super::codex_event::Decoder::new(invocation.max_line_bytes);
     let mut events = Vec::new();
     let args = invocation.argv();
-    let captured = capture_observed_with_identity(
+    let secret = credentials::secret(&invocation.environment, ProviderKind::Codex);
+    let mut stderr_redactor = DiagnosticRedactor::new(secret);
+    let mut stdout_redactor = DiagnosticRedactor::new(secret);
+    let captured = capture_observed_with_identity_env(
         binary,
         &args,
         Some(&invocation.repository),
         prompt,
         invocation.deadline,
         invocation.max_stream_bytes,
+        &launch_environment(binary, &invocation.environment),
         on_spawn,
         |stream, bytes| {
             match stream {
                 Stream::Stdout => {
-                    event_log.write_all(bytes)?;
-                    let decoded = decoder.push(bytes)?;
+                    stdout_redactor.write(&mut event_log, bytes)?;
+                    let mut decoded = decoder.push(bytes)?;
+                    for event in &mut decoded {
+                        redact_json(event, secret);
+                    }
                     for event in &decoded {
                         if let Some(progress) = super::progress::codex_progress(event) {
                             on_progress(&progress)?;
@@ -220,12 +234,14 @@ pub(crate) async fn invoke_with_binary(
                     }
                     events.extend(decoded);
                 }
-                Stream::Stderr => stderr_log.write_all(bytes)?,
+                Stream::Stderr => stderr_redactor.write(&mut stderr_log, bytes)?,
             }
             Ok(())
         },
     )
     .await;
+    stdout_redactor.finish(&mut event_log)?;
+    stderr_redactor.finish(&mut stderr_log)?;
     event_log.sync_all()?;
     stderr_log.sync_all()?;
     let metadata = serde_json::json!({
@@ -238,23 +254,30 @@ pub(crate) async fn invoke_with_binary(
     let mut metadata_file = private_file(&metadata_path)?;
     metadata_file.write_all(metadata.to_string().as_bytes())?;
     metadata_file.sync_all()?;
+    sanitize_result_file(&invocation.result_path, invocation.max_result_bytes, secret)?;
     let captured = captured?;
     if captured.code != Some(0) {
+        if let Some(error) = classify_failure(&captured) {
+            return Err(error);
+        }
         return Err(Error::Preflight(format!(
             "Codex invocation failed with exit {:?}; inspect diagnostics at {}",
             captured.code,
             invocation.diagnostics_dir.display()
         )));
     }
-    events.extend(decoder.finish()?);
+    for mut event in decoder.finish()? {
+        redact_json(&mut event, secret);
+        events.push(event);
+    }
     if events
         .iter()
         .any(|event| matches!(event["type"].as_str(), Some("turn.failed" | "error")))
         || !events.iter().any(|event| event["type"] == "turn.completed")
     {
-        return Err(Error::Preflight(
-            "Codex invocation did not complete successfully".into(),
-        ));
+        return Err(classify_failure(&captured).unwrap_or_else(|| {
+            Error::Preflight("Codex invocation did not complete successfully".into())
+        }));
     }
     let thread_id = events
         .iter()
@@ -270,8 +293,9 @@ pub(crate) async fn invoke_with_binary(
     if bytes.len() > invocation.max_result_bytes {
         return Err(Error::Limit("Codex result limit exceeded".into()));
     }
-    let result = serde_json::from_slice(&bytes)
+    let mut result = serde_json::from_slice(&bytes)
         .map_err(|_| Error::Preflight("invalid Codex result JSON".into()))?;
+    redact_json(&mut result, secret);
     Ok(CodexOutcome {
         thread_id,
         exit_code: 0,
@@ -279,6 +303,75 @@ pub(crate) async fn invoke_with_binary(
         events_path,
         stderr_path,
     })
+}
+
+fn sanitize_result_file(path: &Path, limit: usize, secret: Option<&str>) -> Result<()> {
+    let Some(secret) = secret else {
+        return Ok(());
+    };
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        // Keep an oversized process result from retaining unredacted credentials.
+        fs::write(path, b"")?;
+        return Err(Error::Limit("Codex result limit exceeded".into()));
+    }
+    let sanitized = credentials::redact(&bytes, Some(secret));
+    if sanitized != bytes {
+        fs::write(path, sanitized)?;
+    }
+    Ok(())
+}
+
+fn classify_failure(captured: &crate::process::Captured) -> Option<Error> {
+    let stdout = String::from_utf8_lossy(&captured.stdout);
+    if stdout
+        .lines()
+        .filter(|line| line.contains("usage limit"))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|event| match event["type"].as_str() {
+            Some("error") => event["message"].as_str().map(str::to_owned),
+            Some("turn.failed") => event["error"]["message"].as_str().map(str::to_owned),
+            _ => None,
+        })
+        .any(|message| {
+            message
+                .to_ascii_lowercase()
+                .contains("hit your usage limit")
+        })
+    {
+        return Some(Error::CodexUsageLimit);
+    }
+    credentials::failure_summary(&String::from_utf8_lossy(&captured.stderr))
+        .or_else(|| credentials::failure_summary(&stdout))
+        .map(|message| Error::Preflight(message.into()))
+}
+
+fn redact_json(value: &mut serde_json::Value, secret: Option<&str>) {
+    let Some(secret) = secret else {
+        return;
+    };
+    match value {
+        serde_json::Value::String(value) if value.contains(secret) => {
+            *value = value.replace(secret, "[redacted]");
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                redact_json(value, Some(secret));
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.values_mut() {
+                redact_json(value, Some(secret));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn private_directory(path: &Path) -> Result<()> {
@@ -306,8 +399,13 @@ fn private_file(path: &Path) -> Result<fs::File> {
 
 pub fn find_executable(name: &str) -> Result<PathBuf> {
     let path = std::env::var_os("PATH").ok_or_else(|| Error::Preflight("PATH not set".into()))?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
+    let mut names = vec![OsString::from(name)];
+    if cfg!(windows) && Path::new(name).extension().is_none() {
+        names.extend([format!("{name}.exe").into(), format!("{name}.cmd").into()]);
+    }
+    for candidate in
+        std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+    {
         if candidate.is_file() {
             #[cfg(unix)]
             {
@@ -325,15 +423,42 @@ pub fn find_executable(name: &str) -> Result<PathBuf> {
     )))
 }
 
+pub(crate) fn launch_environment(
+    binary: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Vec<(OsString, OsString)> {
+    let mut environment = environment.clone();
+    if let Some(parent) = binary.parent().filter(|parent| {
+        parent
+            .join(if cfg!(windows) { "node.exe" } else { "node" })
+            .is_file()
+    }) {
+        let path = environment
+            .get(std::ffi::OsStr::new("PATH"))
+            .cloned()
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(
+            std::iter::once(parent.to_path_buf()).chain(std::env::split_paths(&path)),
+        ) {
+            environment.insert("PATH".into(), path);
+        }
+    }
+    environment.into_iter().collect()
+}
+
 async fn text_command(binary: &Path, args: &[&str]) -> Result<String> {
     let args: Vec<OsString> = args.iter().map(Into::into).collect();
-    let output = capture(
+    let output = capture_observed_with_identity_env(
         binary,
         &args,
         None,
         b"",
         Duration::from_secs(10),
         1024 * 1024,
+        &launch_environment(binary, &BTreeMap::new()),
+        |_| Ok(()),
+        |_, _| Ok(()),
     )
     .await?;
     if output.code != Some(0) {
@@ -418,7 +543,16 @@ pub struct ProbeResult {
 /// Bounded, read-only connectivity check; does not execute a product workflow.
 pub async fn readonly_probe(tools: &LocalTools) -> Result<ProbeResult> {
     let temp = tempfile::tempdir()?;
-    probe_in(tools, temp.path(), None, None).await
+    probe_in(
+        &tools.codex_binary,
+        &tools.codex_version,
+        Some(&tools.git_binary),
+        temp.path(),
+        None,
+        None,
+        &BTreeMap::new(),
+    )
+    .await
 }
 
 /// Retain each probe in a fresh private directory, including failure diagnostics.
@@ -431,6 +565,42 @@ pub async fn readonly_probe_logged_with_model(
     root: &Path,
     model: Option<&str>,
 ) -> Result<ProbeResult> {
+    readonly_probe_logged_at(
+        &tools.codex_binary,
+        &tools.codex_version,
+        Some(&tools.git_binary),
+        root,
+        model,
+        &BTreeMap::new(),
+    )
+    .await
+}
+
+pub(crate) async fn readonly_agent_probe(
+    tools: &CodexExecutable,
+    root: &Path,
+    model: Option<&str>,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<ProbeResult> {
+    readonly_probe_logged_at(
+        &tools.binary,
+        &tools.version,
+        None,
+        root,
+        model,
+        environment,
+    )
+    .await
+}
+
+async fn readonly_probe_logged_at(
+    binary: &Path,
+    version: &str,
+    git_binary: Option<&Path>,
+    root: &Path,
+    model: Option<&str>,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<ProbeResult> {
     let dir = tempfile::Builder::new()
         .prefix("probe-")
         .tempdir_in(root)?
@@ -440,7 +610,16 @@ pub async fn readonly_probe_logged_with_model(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let result = probe_in(tools, &dir, Some(dir.clone()), model).await;
+    let result = probe_in(
+        binary,
+        version,
+        git_binary,
+        &dir,
+        Some(dir.clone()),
+        model,
+        environment,
+    )
+    .await;
     if let Err(error) = &result {
         let message = format!("{error}\nDiagnostics: {}", dir.display());
         return Err(Error::Preflight(message));
@@ -449,10 +628,13 @@ pub async fn readonly_probe_logged_with_model(
 }
 
 async fn probe_in(
-    tools: &LocalTools,
+    binary: &Path,
+    version: &str,
+    git_binary: Option<&Path>,
     dir: &Path,
     diagnostics_dir: Option<PathBuf>,
     model: Option<&str>,
+    environment: &BTreeMap<OsString, OsString>,
 ) -> Result<ProbeResult> {
     use super::codex_event::Decoder;
     use std::io::Write;
@@ -468,17 +650,19 @@ async fn probe_in(
     }
     let repo = dir.join("repo");
     std::fs::create_dir(&repo)?;
-    let git = capture(
-        &tools.git_binary,
-        &["init".into(), "--quiet".into(), repo.as_os_str().into()],
-        None,
-        b"",
-        Duration::from_secs(10),
-        1024 * 1024,
-    )
-    .await?;
-    if git.code != Some(0) {
-        return Err(Error::Preflight("probe Git init failed".into()));
+    if let Some(git_binary) = git_binary {
+        let git = capture(
+            git_binary,
+            &["init".into(), "--quiet".into(), repo.as_os_str().into()],
+            None,
+            b"",
+            Duration::from_secs(10),
+            1024 * 1024,
+        )
+        .await?;
+        if git.code != Some(0) {
+            return Err(Error::Preflight("probe Git init failed".into()));
+        }
     }
     let schema = dir.join("schema.json");
     let output = dir.join("result.json");
@@ -487,6 +671,9 @@ async fn probe_in(
     let mut stderr_log = private_file(&dir.join("stderr.log"))?;
     std::fs::write(&schema, br#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}"#)?;
     let mut args: Vec<OsString> = vec!["exec".into(), "--cd".into(), repo.as_os_str().into()];
+    if git_binary.is_none() {
+        args.push(FOLDER_FLAG.into());
+    }
     if let Some(model) = model {
         args.extend(["--model".into(), model.into()]);
     }
@@ -503,29 +690,36 @@ async fn probe_in(
     let mut decoder = Decoder::new(8 * 1024 * 1024);
     let mut events = Vec::new();
     let mut metadata = private_file(&dir.join("metadata.json"))?;
-    let captured = capture_observed(
-        &tools.codex_binary,
+    let secret = credentials::secret(environment, ProviderKind::Codex);
+    let mut stderr_redactor = DiagnosticRedactor::new(secret);
+    let mut stdout_redactor = DiagnosticRedactor::new(secret);
+    let captured = capture_observed_with_identity_env(
+        binary,
         &args,
         Some(&repo),
         b"Return the JSON object {\"ok\":true}. Do not edit files or run commands.",
         Duration::from_secs(120),
         8 * 1024 * 1024,
+        &launch_environment(binary, environment),
+        |_| Ok(()),
         |stream, bytes| {
             match stream {
                 Stream::Stdout => {
-                    event_log.write_all(bytes)?;
+                    stdout_redactor.write(&mut event_log, bytes)?;
                     events.extend(decoder.push(bytes)?);
                 }
-                Stream::Stderr => stderr_log.write_all(bytes)?,
+                Stream::Stderr => stderr_redactor.write(&mut stderr_log, bytes)?,
             }
             Ok(())
         },
     )
     .await;
+    stdout_redactor.finish(&mut event_log)?;
+    stderr_redactor.finish(&mut stderr_log)?;
     event_log.sync_all()?;
     stderr_log.sync_all()?;
     let record = serde_json::json!({
-        "codex_version": tools.codex_version,
+        "codex_version": version,
         "argv": args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>(),
         "exit_code": captured.as_ref().ok().and_then(|c| c.code),
         "capture_error": captured.as_ref().err().map(ToString::to_string),
@@ -533,22 +727,28 @@ async fn probe_in(
     });
     metadata.write_all(record.to_string().as_bytes())?;
     metadata.sync_all()?;
+    sanitize_result_file(&output, 8 * 1024 * 1024, secret)?;
     let captured = captured?;
     if captured.code != Some(0) {
+        if let Some(error) = classify_failure(&captured) {
+            return Err(error);
+        }
         // Do not print untrusted stderr (which can contain credentials/configuration).
         return Err(Error::Preflight(format!(
             "Codex probe failed with exit {:?}; verify local Codex login/configuration",
             captured.code
         )));
     }
-    events.extend(decoder.finish()?);
+    for mut event in decoder.finish()? {
+        redact_json(&mut event, secret);
+        events.push(event);
+    }
     if events
         .iter()
         .any(|e| matches!(e["type"].as_str(), Some("turn.failed" | "error")))
     {
-        return Err(Error::Preflight(
-            "Codex probe emitted a failure event".into(),
-        ));
+        return Err(classify_failure(&captured)
+            .unwrap_or_else(|| Error::Preflight("Codex probe emitted a failure event".into())));
     }
     if !events.iter().any(|e| e["type"] == "turn.completed") {
         return Err(Error::Preflight(
@@ -564,7 +764,7 @@ async fn probe_in(
         .to_owned();
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(output)?
+    std::fs::File::open(&output)?
         .take(8 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > 8 * 1024 * 1024 {

@@ -3,13 +3,25 @@ import { isTauri } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
-import { ChatTurnMessage } from "./ChatTranscript";
+import { ChatTurnMessage, ChatUserMessage } from "./ChatTranscript";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
 import { folderDisplayName, runStateLabel, type ChatFolder, type ChatSummary, type ChatTurnRequest, type Project, type RunTarget } from "./chatModel";
 import { isActive, runBindingIssues, type AgentManagementSnapshot, type RunSummary, type Team } from "./model";
 import "./chat.css";
 
 type Draft = { goal: string; folder?: ChatFolder; teamId?: string; targetBranch: string };
+type PendingTurn = {
+  requestId: string;
+  goal: string;
+  teamId: string;
+  teamName: string;
+  folder: ChatFolder;
+  projectId?: string | null;
+} & (
+  | { state: "sending" | "confirming" }
+  | { state: "accepted"; runId: string }
+  | { state: "failed"; reason: string }
+);
 type ChatHomeProps = {
   active: boolean;
   detail?: ReactNode;
@@ -27,6 +39,13 @@ const projectDraftPrefix = "project:";
 const projectDraftKey = (id: string) => `${projectDraftPrefix}${id}`;
 const folderMode = (kind: ChatFolder["workspaceKind"]) =>
   kind === "git_worktree" ? "隔离工作区" : "直接在所选文件夹中执行";
+const submissionLabels = { sending: "正在发送", confirming: "等待确认", accepted: "已发送", failed: "发送失败" };
+
+function hasPersistedTurn(chat: ChatSummary | undefined, pending: PendingTurn) {
+  return chat?.turns.some((turn) =>
+    turn.requestId === pending.requestId || (pending.state === "accepted" && turn.runId === pending.runId),
+  ) ?? false;
+}
 
 export function ChatHome({
   active, detail, detailRunId, onSettings, onManageTeams, onManageCapabilities, onOpenRun, onReturnToChat,
@@ -51,7 +70,7 @@ export function ChatHome({
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [errors, setErrors] = useState<Record<string, string | null>>({});
   const [submitting, setSubmitting] = useState<Set<string>>(new Set());
-  const [acceptedRuns, setAcceptedRuns] = useState<Record<string, string>>({});
+  const [pendingTurns, setPendingTurns] = useState<Record<string, PendingTurn>>({});
   const [selectingFolder, setSelectingFolder] = useState(false);
   const [showJump, setShowJump] = useState(false);
   const selectedRef = useRef(temporaryDraft);
@@ -70,30 +89,30 @@ export function ChatHome({
   const isComposing = useRef(false);
 
   const chat = history.chats.find((item) => item.id === selected);
+  const pending = pendingTurns[selected];
+  const visiblePending = pending && !hasPersistedTurn(chat, pending) ? pending : undefined;
+  const showTranscript = Boolean(chat || visiblePending);
   const isProjectDraft = selected.startsWith(projectDraftPrefix);
   const isNewChat = isProjectDraft || selected === temporaryDraft;
-  const selectedProjectId = isProjectDraft ? selected.slice(projectDraftPrefix.length) : chat?.projectId;
+  const selectedProjectId = isProjectDraft ? selected.slice(projectDraftPrefix.length) : (chat?.projectId ?? pending?.projectId);
   const project = projects.find((item) => item.id === selectedProjectId);
   const matchingProject = chat && !chat.projectId ? projects.find((item) => item.folder === chat.folder) : undefined;
   const draft = drafts[selected] ?? emptyDraft;
   const lastTurn = chat?.turns.at(-1);
   const teams = setup?.teams ?? [];
   const defaultTeam = teams.find((item) => item.id === "default")?.id ?? teams[0]?.id;
-  const teamChoice = draft.teamId ?? lastTurn?.teamId ?? defaultTeam;
+  const teamChoice = draft.teamId ?? visiblePending?.teamId ?? lastTurn?.teamId ?? defaultTeam;
   const team = teams.find((item) => item.id === teamChoice);
-  const folder = chat ?? (isProjectDraft ? project : draft.folder);
+  const folder = chat ?? (isProjectDraft ? project : draft.folder) ?? visiblePending?.folder;
   const busy = submitting.has(selected);
-  const pendingRun = acceptedRuns[selected];
-  const awaitingRun = Boolean(pendingRun && !chat?.turns.some((turn) => turn.runId === pendingRun));
-  const waiting = awaitingRun || Boolean(lastTurn && (isActive(lastTurn.state) || !lastTurn.readyForContinuation));
+  const previousTurnBusy = Boolean(lastTurn && (isActive(lastTurn.state) || !lastTurn.readyForContinuation));
+  const waiting = visiblePending?.state === "accepted" || previousTurnBusy;
   const bindingIssues = team && setup ? runBindingIssues(setup.agents, team.graph.nodes.map((node) => node.capability)) : [];
   const canSend = desktop && !setupLoading && !setupError && !!team && !!folder
     && !bindingIssues.length && !!draft.goal.trim() && !waiting && !busy && !selectingFolder && deletingChat !== selected;
   const hasActiveRun = history.chats.some((item) =>
     item.turns.some((turn) => isActive(turn.state) || !turn.readyForContinuation),
-  ) || Object.entries(acceptedRuns).some(([chatId, runId]) =>
-    !history.chats.find((item) => item.id === chatId)?.turns.some((turn) => turn.runId === runId),
-  );
+  ) || Object.values(pendingTurns).some((turn) => turn.state === "accepted");
   const chatRunIds = new Set(history.chats.flatMap((item) => item.turns.map((turn) => turn.runId)));
   const legacyRuns = history.runs.filter((run) => !chatRunIds.has(run.id));
   const temporaryChats = history.chats.filter((item) => !item.projectId);
@@ -132,6 +151,12 @@ export function ChatHome({
         const [chats, runs] = await Promise.all([api.listChats(), api.listRuns()]);
         if (generation !== historyGeneration.current) return;
         setHistory({ chats, runs });
+        setPendingTurns((current) => {
+          const pending = Object.entries(current);
+          const remaining = pending.filter(([chatId, turn]) => turn.state !== "accepted" ||
+            !hasPersistedTurn(chats.find((item) => item.id === chatId), turn));
+          return remaining.length === pending.length ? current : Object.fromEntries(remaining);
+        });
         setHistoryError(null);
       } catch (reason) {
         if (generation === historyGeneration.current) setHistoryError(String(reason));
@@ -196,7 +221,7 @@ export function ChatHome({
     });
     observer.observe(transcript.current);
     return () => observer.disconnect();
-  }, [Boolean(chat), Boolean(detail)]);
+  }, [showTranscript, Boolean(detail)]);
 
   function navigateChat(id: string) {
     initialSelectionHandled.current = true;
@@ -273,7 +298,7 @@ export function ChatHome({
 
   async function send() {
     const key = selected;
-    if (!canSend || !team || submissions.current.has(key)) return;
+    if (!canSend || !team || !folder || submissions.current.has(key)) return;
     const data: Omit<ChatTurnRequest, "requestId"> = {
       goal: draft.goal,
       teamId: team.id,
@@ -287,39 +312,63 @@ export function ChatHome({
     const retry = retries.current.get(key);
     const requestId = retry?.fingerprint === fingerprint ? retry.requestId : submissionId();
     const request = { ...data, requestId };
+    const turn = {
+      requestId, goal: draft.goal, teamId: team.id, teamName: team.name,
+      folder: { folder: folder.folder, workspaceKind: folder.workspaceKind },
+      projectId: selectedProjectId,
+    };
+    function restoreDraft() {
+      setDrafts((current) => {
+        const nextDraft = current[key] ?? emptyDraft;
+        return nextDraft.goal ? current : { ...current, [key]: { ...nextDraft, goal: turn.goal } };
+      });
+    }
     retries.current.set(key, { fingerprint, requestId });
     submissions.current.add(key);
     setSubmitting(new Set(submissions.current));
     setErrors((current) => ({ ...current, [key]: null }));
+    setPendingTurns((current) => ({ ...current, [key]: { ...turn, state: "sending" } }));
+    setDrafts((current) => ({ ...current, [key]: { ...draft, goal: "" } }));
+    followTranscript.current = true;
+    setShowJump(false);
     try {
       let result = await api.submitChatTurn(request);
       while (result.status === "confirmation_required") {
+        setPendingTurns((current) => ({ ...current, [key]: { ...turn, state: "confirming" } }));
         const accepted = await confirm(result.reason, {
           title: "接续上一轮", kind: "warning", okLabel: "继续", cancelLabel: "取消",
         });
-        if (!accepted) return;
+        if (!accepted) {
+          setPendingTurns(({ [key]: _cancelled, ...rest }) => rest);
+          restoreDraft();
+          return;
+        }
+        setPendingTurns((current) => ({ ...current, [key]: { ...turn, state: "sending" } }));
         result = await api.submitChatTurn({ ...request, confirmation: result.confirmation });
       }
-      const chatId = result.chatId;
-      setAcceptedRuns((current) => ({ ...current, [chatId]: result.runId }));
-      retries.current.delete(key);
-      setDrafts((current) => {
-        const next = { ...current };
-        delete next[key];
-        return next;
+      const { chatId, runId } = result;
+      setPendingTurns(({ [key]: _sent, ...rest }) => {
+        if (rest[chatId]) return rest;
+        return { ...rest, [chatId]: { ...turn, state: "accepted", runId } };
       });
-      if (selectedRef.current === key) {
-        followTranscript.current = true;
-        setShowJump(false);
-        if (selectedRef.current !== chatId) {
+      retries.current.delete(key);
+      if (chatId !== key) {
+        setDrafts((current) => {
+          const { [key]: nextDraft, ...rest } = current;
+          if (!nextDraft?.goal) return rest;
+          if (rest[chatId]?.goal) return current;
+          return { ...rest, [chatId]: { ...emptyDraft, goal: nextDraft.goal } };
+        });
+        if (selectedRef.current === key) {
           selectedRef.current = chatId;
           setSelected(chatId);
         }
       }
-      await refreshHistory();
+      void refreshHistory();
     } catch (reason) {
-      setErrors((current) => ({ ...current, [key]: String(reason) }));
-      await refreshHistory();
+      setPendingTurns((current) => ({ ...current, [key]: { ...turn, state: "failed", reason: String(reason) } }));
+      restoreDraft();
+      void refreshHistory();
     } finally {
       submissions.current.delete(key);
       setSubmitting(new Set(submissions.current));
@@ -327,7 +376,7 @@ export function ChatHome({
   }
 
   const folderName = folder ? folderDisplayName(folder.folder) : undefined;
-  const headerPath = chat?.workspace ?? project?.folder;
+  const headerPath = chat?.workspace ?? project?.folder ?? pending?.folder.folder;
   const chatTitle = chat?.title ?? (project ? "新对话" : "临时对话");
 
   async function deleteConversation(item: ChatSummary) {
@@ -347,7 +396,7 @@ export function ChatHome({
         chats: current.chats.filter((chat) => chat.id !== item.id),
         runs: current.runs.filter((run) => !runs.has(run.id)),
       }));
-      setAcceptedRuns(({ [item.id]: _removed, ...rest }) => rest);
+      setPendingTurns(({ [item.id]: _removed, ...rest }) => rest);
       setDrafts(({ [item.id]: _removed, ...rest }) => rest);
       retries.current.delete(item.id);
       if (selectedRef.current === item.id) {
@@ -365,7 +414,7 @@ export function ChatHome({
   function chatRow(item: ChatSummary) {
     const latest = item.turns.at(-1);
     const running = item.turns.some((turn) => isActive(turn.state) || !turn.readyForContinuation);
-    const locked = running || submitting.has(item.id) || Boolean(acceptedRuns[item.id] && !item.turns.some((turn) => turn.runId === acceptedRuns[item.id]));
+    const locked = running || submitting.has(item.id) || pendingTurns[item.id]?.state === "accepted";
     const current = selected === item.id && !detail;
     return <div key={item.id} className={`chat-history-row${current ? " active" : ""}`}>
       <button className="chat-history-open" aria-current={current ? "page" : undefined} onClick={() => navigateChat(item.id)}>
@@ -474,10 +523,15 @@ export function ChatHome({
         followTranscript.current = isNearBottom;
         setShowJump(!isNearBottom);
       }}>
-        {chat ? <div className="chat-transcript" ref={transcript} role="region" aria-label="群聊消息">
-          {chat.turns.map((turn) => <ChatTurnMessage key={turn.runId} turn={turn}
+        {showTranscript ? <div className="chat-transcript" ref={transcript} role="region" aria-label="群聊消息">
+          {chat?.turns.map((turn) => <ChatTurnMessage key={turn.runId} turn={turn}
             workspaceKind={chat.workspaceKind}
             onRefresh={() => void refreshHistory()} />)}
+          {visiblePending && <article className="chat-turn" aria-live="polite">
+            <ChatUserMessage goal={visiblePending.goal} teamName={visiblePending.teamName}
+              state={visiblePending.state === "failed" ? "failed" : "created"} label={submissionLabels[visiblePending.state]} />
+            {visiblePending.state === "failed" && <p className="chat-turn-status chat-turn-reason" role="alert">{visiblePending.reason}</p>}
+          </article>}
         </div> : isNewChat ? <div className="chat-empty">
           <div className="chat-empty-icon"><img src="/archmage-wizard-cutout.png" alt="" /></div>
           <h1>{project ? `在${project.name}中开始任务` : "把任务交给你的团队"}</h1>
@@ -488,7 +542,7 @@ export function ChatHome({
           </div>
         </div> : <div className="chat-loading" role="status"><LoaderCircle className="spin" size={20} />正在读取对话</div>}
       </div>
-      {(isNewChat || chat) && <div className="chat-composer-area">
+      {(isNewChat || showTranscript) && <div className="chat-composer-area">
         {showJump && <button className="chat-jump" aria-label="跳至最新回复" onClick={() => {
           followTranscript.current = true;
           setShowJump(false);
@@ -513,7 +567,7 @@ export function ChatHome({
             <div className="chat-composer">
               <textarea ref={input} aria-label="任务消息" rows={3} value={draft.goal}
                 placeholder={chat ? "继续交给团队的任务…" : "描述要完成的任务…"}
-                disabled={busy} onChange={(event) => updateDraft(selected, { goal: event.target.value })}
+                onChange={(event) => updateDraft(selected, { goal: event.target.value })}
                 onCompositionStart={() => { isComposing.current = true; }}
                 onCompositionEnd={() => { isComposing.current = false; }}
                 onKeyDown={(event) => {
@@ -522,13 +576,13 @@ export function ChatHome({
                   void send();
                 }} />
               <div className="chat-composer-tools">
-                {chat || isProjectDraft ? <span className="chat-chip chat-folder" title={folder?.folder}><Folder size={14} /><span>{folderName}</span></span>
+                {chat || isProjectDraft || visiblePending?.state === "accepted" ? <span className="chat-chip chat-folder" title={folder?.folder}><Folder size={14} /><span>{folderName}</span></span>
                   : <button type="button" className="chat-chip chat-folder" aria-label="选择文件夹" title={draft.folder?.folder}
                     disabled={!desktop || busy || selectingFolder} onClick={() => void chooseFolder()}>
                     {selectingFolder ? <LoaderCircle className="spin" size={14} /> : <Folder size={14} />}
                     <span>{folderName ?? "选择文件夹"}</span>
                   </button>}
-                {!chat && folder?.workspaceKind === "git_worktree" && <details className="chat-branch">
+                {isNewChat && folder?.workspaceKind === "git_worktree" && <details className="chat-branch">
                   <summary className="chat-chip"><SlidersHorizontal size={14} />高级选项</summary>
                   <label className="chat-branch-field">新建分支（可选）
                     <input value={draft.targetBranch} disabled={busy} placeholder="留空则不新建分支"
@@ -536,7 +590,7 @@ export function ChatHome({
                   </label>
                 </details>}
                 <button type="submit" className="chat-send" aria-label="发送任务" title="发送任务"
-                  disabled={!canSend}>{busy ? <LoaderCircle className="spin" size={18} /> : <ArrowUp size={18} />}</button>
+                  disabled={!canSend}><ArrowUp size={18} /></button>
               </div>
             </div>
           </div>
@@ -548,7 +602,7 @@ export function ChatHome({
             onClick={() => void assignProject(chat.id, matchingProject.id)}>
             {assigningChat === chat.id ? "正在归入项目…" : `归入${matchingProject.name}`}
           </button>}
-          {waiting && <span role="status">{isActive(lastTurn?.state) ? "上一轮正在运行，可先输入草稿" : "正在确认工作区，可以先输入草稿"}</span>}
+          {previousTurnBusy && <span role="status">{isActive(lastTurn?.state) ? "上一轮正在运行，可先输入草稿" : "正在确认工作区，可以先输入草稿"}</span>}
           {!desktop && <span>请在 Archmage 桌面应用中发送任务</span>}
           {setupError && <span role="alert">{setupError} <button className="chat-action" onClick={() => setSetupRevision((value) => value + 1)}>重新检查</button></span>}
           {setup && !setupLoading && !teams.length && <span>还没有可执行的 Team <button className="chat-action" onClick={onManageTeams}>团队管理</button></span>}

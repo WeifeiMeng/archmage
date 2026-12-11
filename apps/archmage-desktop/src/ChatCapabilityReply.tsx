@@ -92,7 +92,7 @@ export function ExecutionDetails(props: DetailProps) {
 
 export function ExecutionDetailContent({ reply, snapshot, events, results, workspaceKind, displayedReport }: DetailProps) {
   const messages = reply.progress.filter((item) => item.kind === "message" && item.text);
-  const activity = reply.progress.filter((item) => item.kind !== "message");
+  const plan = reply.progress.filter((item) => item.kind === "plan").at(-1)?.text?.trim();
   return <>
     {!displayedReport && reply.report && <section><h4>Archmage 执行汇报</h4><p>{reply.report.message}</p></section>}
     {reply.failure && <section><h4>执行原因</h4><p>{reply.failure}</p></section>}
@@ -102,9 +102,9 @@ export function ExecutionDetailContent({ reply, snapshot, events, results, works
       <h4>Agent 实时输出</h4>
       {messages.map((item) => <p key={item.sequence}>{item.text}</p>)}
     </section>}
-    {activity.length > 0 && <section>
-      <h4>计划和执行活动</h4>
-      <ul>{activity.map((item) => <li key={item.sequence}>{item.label}{item.status && ` · ${item.status}`}{item.text && ` · ${item.text}`}</li>)}</ul>
+    {plan && <section>
+      <h4>执行计划</h4>
+      <p>{plan}</p>
     </section>}
     <RoutingProgress snapshot={snapshot} events={events} results={results} attemptId={reply.attemptId} linkResults />
   </>;

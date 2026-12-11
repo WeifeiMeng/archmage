@@ -189,6 +189,15 @@ impl Runtime {
         let registered_run = run_id.to_owned();
         let registered_attempt = source_attempt_id.to_owned();
         let registered_target = target.to_owned();
+        let mut auth_store = self.store()?;
+        let auth_identity = crate::agent::credentials::execution_identity(
+            &auth_store,
+            &binding.agent_instance_id,
+            binding.provider_kind,
+        )?;
+        let environment =
+            crate::agent::credentials::run_environment(&mut auth_store, auth_identity.as_ref())?;
+        drop(auth_store);
         let result = if matches!(
             binding.provider_kind,
             crate::agent::ProviderKind::DeepseekHarness | crate::agent::ProviderKind::Qoder
@@ -202,6 +211,7 @@ impl Runtime {
                 Sandbox::ReadOnly,
                 attempt_dir.join("sessions"),
                 &self.config,
+                environment,
             )?;
             self.provider_pool
                 .invoke_temporary(session, source_attempt_id, &prompt, &schema, move |event| {
@@ -230,10 +240,11 @@ impl Runtime {
                 Sandbox::ReadOnly,
                 &self.config,
             );
-            executor::invoke_in_workspace(
+            executor::invoke_with_environment(
                 &invocation,
                 &prompt,
                 workspace.is_folder(),
+                environment,
                 move |event| match event {
                     ProviderLifecycle::Spawned(identity) => {
                         registration.store()?.register_consultation_process(
@@ -250,7 +261,15 @@ impl Runtime {
             )
             .await
         };
-        self.store()?.finish_consultation_process(&process_id)?;
+        let mut store = self.store()?;
+        store.finish_consultation_process(&process_id)?;
+        if let Err(error) = &result {
+            crate::agent::credentials::record_run_auth_failure(
+                &mut store,
+                auth_identity.as_ref(),
+                error,
+            )?;
+        }
         let outcome = result?;
         let raw = serde_json::to_vec(&outcome.result)
             .map_err(|error| Error::Preflight(error.to_string()))?;

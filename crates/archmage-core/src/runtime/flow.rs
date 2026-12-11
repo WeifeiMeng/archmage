@@ -277,7 +277,17 @@ impl Runtime {
         };
         let folder_baseline = workspace.folder_baseline(sandbox == Sandbox::WorkspaceWrite)?;
         let diagnostics_dir = attempt_dir.join("diagnostics");
-        let outcome = if matches!(
+        let auth_identity = crate::agent::credentials::execution_identity(
+            store,
+            &binding.agent_instance_id,
+            binding.provider_kind,
+        )?;
+        let environment =
+            crate::agent::credentials::run_environment(store, auth_identity.as_ref())?;
+        let credential_revision = auth_identity
+            .as_ref()
+            .and_then(|identity| identity.credential_ref.clone());
+        let result = if matches!(
             binding.provider_kind,
             crate::agent::ProviderKind::DeepseekHarness | crate::agent::ProviderKind::Qoder
         ) {
@@ -294,10 +304,11 @@ impl Runtime {
                     .join(&run.id)
                     .join(key),
                 &self.config,
+                environment,
             )?;
             self.provider_pool
                 .invoke_main(
-                    SidecarKey::new(&run.id, key),
+                    SidecarKey::new(&run.id, key).with_credential(credential_revision),
                     session,
                     attempt_id,
                     &context.rendered,
@@ -314,7 +325,7 @@ impl Runtime {
                         }
                     },
                 )
-                .await?
+                .await
         } else {
             let invocation = provider_execution(
                 binding,
@@ -325,10 +336,11 @@ impl Runtime {
                 sandbox,
                 &self.config,
             );
-            executor::invoke_in_workspace(
+            executor::invoke_with_environment(
                 &invocation,
                 &context.rendered,
                 workspace.is_folder(),
+                environment,
                 |event| match event {
                     ProviderLifecycle::Spawned(identity) => store.attach_attempt_process(
                         attempt_id,
@@ -341,8 +353,16 @@ impl Runtime {
                     }
                 },
             )
-            .await?
+            .await
         };
+        if let Err(error) = &result {
+            crate::agent::credentials::record_run_auth_failure(
+                store,
+                auth_identity.as_ref(),
+                error,
+            )?;
+        }
+        let outcome = result?;
         if workspace_record.directory_identity.is_some() {
             ExecutionWorkspace::open(&workspace_record)?;
         }

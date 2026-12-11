@@ -29,7 +29,10 @@ pub struct Store {
 }
 
 pub(crate) enum AgentObservation<'a> {
-    Discovered(&'a str),
+    Located {
+        version: &'a str,
+        path: &'a Path,
+    },
     DiscoveryFailed(&'a str),
     Ready {
         version: &'a str,
@@ -202,6 +205,7 @@ impl Store {
                 "../../migrations/0022_custom_capabilities.sql"
             ))?;
             tx.execute_batch(include_str!("../../migrations/0023_deleted_chats.sql"))?;
+            tx.execute_batch(include_str!("../../migrations/0024_agent_credentials.sql"))?;
         } else {
             let mut version: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
@@ -304,7 +308,11 @@ impl Store {
                 tx.execute_batch(include_str!("../../migrations/0023_deleted_chats.sql"))?;
                 version = 23;
             }
-            if version != 23 {
+            if version == 23 {
+                tx.execute_batch(include_str!("../../migrations/0024_agent_credentials.sql"))?;
+                version = 24;
+            }
+            if version != 24 {
                 return Err(Error::Preflight(format!(
                     "unsupported database schema {version}"
                 )));
@@ -487,12 +495,51 @@ impl Store {
         })
     }
 
+    pub(crate) fn insert_discovered_agent(
+        &self,
+        input: &AgentInstanceInput,
+        version: &str,
+        source: &str,
+    ) -> Result<bool> {
+        input.validate()?;
+        let path = input.executable_path.as_deref().map(Path::to_string_lossy);
+        let changed = self.db.execute(
+            "INSERT INTO agent_instances(
+                id,provider_kind,display_name,executable_path,provider_route,model,
+                provider_config_json,enabled,discovered_version,detected_path,installation_source
+             ) VALUES(?1,?2,?3,?4,?5,?6,'{}',1,?7,?4,?8)
+             ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![
+                input.id,
+                input.provider_kind.as_str(),
+                input.display_name,
+                path,
+                input.provider_route,
+                input.model,
+                version,
+                source,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn agent_verification_is_fresh(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT COALESCE(
+                connection_state='ready' AND
+                unixepoch('now') - unixepoch(last_verified_at) BETWEEN 0 AND 86399, 0)
+             FROM agent_instances WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn agent_instances(&self) -> Result<Vec<AgentInstance>> {
         let mut query = self.db.prepare(
             "SELECT id,provider_kind,display_name,executable_path,provider_route,model,agent_name,
                     provider_config_json,enabled,
                     connection_state,discovered_version,last_verified_at,last_error,
-                    verification_thread_id
+                    verification_thread_id,credential_ref,detected_path,installation_source
              FROM agent_instances ORDER BY created_at,id",
         )?;
         Ok(query
@@ -505,7 +552,7 @@ impl Store {
             "SELECT id,provider_kind,display_name,executable_path,provider_route,model,agent_name,
                     provider_config_json,enabled,
                     connection_state,discovered_version,last_verified_at,last_error,
-                    verification_thread_id
+                    verification_thread_id,credential_ref,detected_path,installation_source
              FROM agent_instances WHERE id=?1",
             [id],
             agent_instance_row,
@@ -541,6 +588,10 @@ impl Store {
                 agent_name=excluded.agent_name,
                 provider_config_json=excluded.provider_config_json,
                 enabled=excluded.enabled,
+                detected_path=CASE WHEN agent_instances.executable_path IS excluded.executable_path
+                    THEN agent_instances.detected_path ELSE NULL END,
+                installation_source=CASE WHEN agent_instances.executable_path IS excluded.executable_path
+                    THEN agent_instances.installation_source ELSE NULL END,
                 connection_state=CASE
                     WHEN agent_instances.executable_path IS excluded.executable_path
                      AND agent_instances.provider_route IS excluded.provider_route
@@ -723,11 +774,13 @@ impl Store {
             Option<String>,
             String,
             bool,
+            Option<String>,
+            Option<String>,
         );
         let current: Option<AgentExecutionIdentity> = tx
             .query_row(
                 "SELECT provider_kind,executable_path,provider_route,model,agent_name,
-                        provider_config_json,enabled FROM agent_instances WHERE id=?1",
+                        provider_config_json,enabled,credential_ref,detected_path FROM agent_instances WHERE id=?1",
                 [&expected.id],
                 |row| {
                     Ok((
@@ -738,12 +791,23 @@ impl Store {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((provider, path, provider_route, model, agent_name, provider_config, enabled)) =
-            current
+        let Some((
+            provider,
+            path,
+            provider_route,
+            model,
+            agent_name,
+            provider_config,
+            enabled,
+            credential_ref,
+            detected_path,
+        )) = current
         else {
             return Ok(false);
         };
@@ -758,24 +822,32 @@ impl Store {
             || agent_name != expected.agent_name
             || parse_json(provider_config, 5)? != expected.provider_config
             || enabled != expected.enabled
+            || credential_ref != expected.credential_ref
+            || detected_path.as_deref()
+                != expected
+                    .detected_path
+                    .as_deref()
+                    .map(Path::to_string_lossy)
+                    .as_deref()
         {
             return Ok(false);
         }
         match observation {
-            AgentObservation::Discovered(version) => {
+            AgentObservation::Located { version, path } => {
                 tx.execute(
                     "UPDATE agent_instances SET
-                        connection_state=CASE WHEN discovered_version=?2 AND connection_state='ready' THEN 'ready' ELSE 'unverified' END,
-                        last_verified_at=CASE WHEN discovered_version=?2 AND connection_state='ready' THEN last_verified_at ELSE NULL END,
-                        verification_thread_id=CASE WHEN discovered_version=?2 AND connection_state='ready' THEN verification_thread_id ELSE NULL END,
-                        discovered_version=?2, last_error=NULL,
+                        connection_state=CASE WHEN detected_path=?3 AND discovered_version=?2 AND connection_state='ready' THEN 'ready' ELSE 'unverified' END,
+                        last_verified_at=CASE WHEN detected_path=?3 AND discovered_version=?2 AND connection_state='ready' THEN last_verified_at ELSE NULL END,
+                        verification_thread_id=CASE WHEN detected_path=?3 AND discovered_version=?2 AND connection_state='ready' THEN verification_thread_id ELSE NULL END,
+                        installation_source=CASE WHEN detected_path=?3 THEN COALESCE(installation_source,'local') ELSE 'local' END,
+                        detected_path=?3, discovered_version=?2, last_error=NULL,
                         updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-                    rusqlite::params![expected.id, version],
+                    rusqlite::params![expected.id, version, path.to_string_lossy()],
                 )?;
             }
             AgentObservation::DiscoveryFailed(message) => {
                 tx.execute(
-                    "UPDATE agent_instances SET connection_state='failed', discovered_version=NULL,
+                    "UPDATE agent_instances SET connection_state='failed', discovered_version=NULL, detected_path=NULL,
                         last_verified_at=NULL, last_error=?2,
                         verification_thread_id=NULL,
                         updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
@@ -805,6 +877,31 @@ impl Store {
         Ok(true)
     }
 
+    pub(crate) fn update_agent_credential(
+        &self,
+        expected: &AgentInstance,
+        reference: &str,
+    ) -> Result<()> {
+        let changed = self.db.execute(
+            "UPDATE agent_instances SET credential_ref=?4,
+                connection_state='unverified', last_verified_at=NULL, last_error=NULL,
+                verification_thread_id=NULL,
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id=?1 AND provider_kind=?2 AND credential_ref IS ?3 AND enabled=1",
+            rusqlite::params![
+                expected.id,
+                expected.provider_kind.as_str(),
+                expected.credential_ref,
+                reference
+            ],
+        )?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(Error::Conflict)
+        }
+    }
+
     pub fn record_agent_failed(&mut self, id: &str, message: &str) -> Result<()> {
         let changed = self.db.execute(
             "UPDATE agent_instances SET
@@ -832,6 +929,7 @@ fn agent_instance_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentInstance
         rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(error))
     })?;
     let executable_path: Option<String> = row.get(3)?;
+    let credential_ref: Option<String> = row.get(14)?;
     Ok(AgentInstance {
         id: row.get(0)?,
         provider_kind,
@@ -844,9 +942,15 @@ fn agent_instance_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentInstance
         enabled: row.get(8)?,
         connection_state,
         discovered_version: row.get(10)?,
+        detected_path: row.get::<_, Option<String>>(15)?.map(Into::into),
+        installation_source: row.get(16)?,
         last_verified_at: row.get(11)?,
         last_error: row.get(12)?,
         verification_thread_id: row.get(13)?,
+        has_saved_credential: credential_ref
+            .as_deref()
+            .is_some_and(|reference| !reference.starts_with("native:")),
+        credential_ref,
     })
 }
 fn workspace_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkspaceRecord> {

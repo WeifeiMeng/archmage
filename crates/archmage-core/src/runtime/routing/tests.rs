@@ -8,7 +8,7 @@ use crate::{
     team::TeamGraph,
 };
 use serde_json::json;
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -33,6 +33,11 @@ while [ "$#" -gt 0 ]; do
 done
 context=$(cat)
 case "$context" in
+  *'Review the final changes'*'"capability":"reviewer"'*)
+    echo '{"type":"thread.started","thread_id":"fixture"}'
+    echo '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try again later."}}'
+    exit 1
+    ;;
   *'"capability":"custom-'*)
     [ "$sandbox" = read-only ]
     printf '%s' "$context" | grep -q 'Inspect defect reports without changing files'
@@ -126,6 +131,11 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
             ("answer", Some("implemented")),
             ("clarify", None),
             ("blocked", None),
+            ("reviewer", None),
+            ("answer_from_runtime", None),
+            ("workspace", None),
+            ("incomplete", None),
+            ("incomplete", None),
         ]
         .into_iter()
         .enumerate()
@@ -154,6 +164,10 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
                     5 | 6 => "Which branch is checked out?",
                     7 => "Publish to the target endpoint",
                     8 => "Use staging",
+                    9 => "Review the final changes",
+                    10 => "Why did the Reviewer stop?",
+                    11 => "Which project branch and execution directory am I using?",
+                    12 | 13 => "Review the local repository",
                     _ => "Verify and fix the defect",
                 }
             );
@@ -200,6 +214,21 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
                 vec![]
             };
             let decision = match target {
+                "answer_from_runtime" => {
+                    assert!(
+                        input["runtime_facts"]["previous_run"]
+                            .as_str()
+                            .unwrap()
+                            .contains("Codex 用量已达到上限")
+                    );
+                    json!({"action":"answer_from_runtime","fact":"previous_run","reason":"The run ledger records the cause"})
+                }
+                "workspace" => {
+                    let facts = input["runtime_facts"]["workspace"].as_str().unwrap();
+                    assert!(facts.contains("attached Git worktree"));
+                    json!({"action":"answer_from_runtime","fact":"workspace","reason":"Report the attached workspace"})
+                }
+                "incomplete" => json!({"action":"dispatch"}),
                 "answer" => json!({
                     "action":"answer", "artifact_ids":evidence, "reason":"The evidence answers the task",
                     "message": if branch_question { "The worktree is in detached HEAD at 191bd2e." } else { "The defect was fixed and the retest passed." }
@@ -214,7 +243,15 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
                     json!({"action":"dispatch","capability_id":target,"artifact_ids":evidence,"reason":"Next step"})
                 }
             };
-            let response = json!({"choices":[{"finish_reason":"stop","message":{"content":decision.to_string()}}]}).to_string();
+            let finish_reason = if target == "incomplete" {
+                "length"
+            } else {
+                "stop"
+            };
+            let content = (target != "incomplete").then(|| decision.to_string());
+            let response =
+                json!({"choices":[{"finish_reason":finish_reason,"message":{"content":content}}]})
+                    .to_string();
             stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
         }
     });
@@ -406,12 +443,169 @@ async fn routed_chat_dispatches_revisits_and_completes_from_deliverable_evidence
         .find(|event| event.event_type == "archmage.final")
         .unwrap();
     assert_eq!(block_event.payload["kind"], "blocked");
+
+    let mut request = follow_up("Review the final changes", blocked.id);
+    let turn = runtime.submit_chat_turn(request.clone()).await.unwrap();
+    let turn = if let ChatSubmitResult::ConfirmationRequired { confirmation, .. } = turn.result {
+        request.confirmation = Some(confirmation);
+        runtime.submit_chat_turn(request).await.unwrap()
+    } else {
+        turn
+    };
+    let failed_id = turn.prepared.as_ref().unwrap().run_id.clone();
+    assert!(
+        runtime
+            .run_chat_to_terminal(turn.prepared.unwrap())
+            .await
+            .is_err()
+    );
+    let events = runtime.events(&failed_id, 0).unwrap();
+    for kind in ["node.failed", "workflow.failed"] {
+        let failure = events
+            .iter()
+            .find(|event| event.event_type == kind)
+            .unwrap();
+        assert_eq!(failure.payload["error_code"], "codex_usage_limit");
+        assert_eq!(failure.payload["reason"], "Codex 用量已达到上限。");
+    }
+    assert!(events.iter().any(|event| {
+        event.event_type == "archmage.final"
+            && event.payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("Codex 用量已达到上限")
+    }));
+
+    let mut request = follow_up("Why did the Reviewer stop?", failed_id);
+    let turn = runtime.submit_chat_turn(request.clone()).await.unwrap();
+    let ChatSubmitResult::ConfirmationRequired { confirmation, .. } = turn.result else {
+        panic!("expected confirmation after failure");
+    };
+    request.confirmation = Some(confirmation);
+    let turn = runtime.submit_chat_turn(request).await.unwrap();
+    let answer = runtime
+        .run_chat_to_terminal(turn.prepared.unwrap())
+        .await
+        .unwrap();
+    assert!(answer.flow_deliveries.is_empty());
+    assert!(runtime.events(&answer.id, 0).unwrap().iter().any(|event| {
+        event.event_type == "archmage.final"
+            && event.payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("Codex 用量已达到上限")
+    }));
+
+    let repository = temp.path().join("repository");
+    fs::create_dir(&repository).unwrap();
+    for args in [
+        &["init", "-b", "fixture-branch"][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ][..],
+    ] {
+        let output = Command::new("git")
+            .current_dir(&repository)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let new_chat = |goal: &str| ChatTurnRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        chat_id: None,
+        project_id: None,
+        folder: Some(repository.clone()),
+        goal: goal.into(),
+        team_id: fixed_team.id.clone(),
+        target_branch: None,
+        parent_run_id: None,
+        confirmation: None,
+    };
+    let turn = runtime
+        .submit_chat_turn(new_chat(
+            "Which project branch and execution directory am I using?",
+        ))
+        .await
+        .unwrap();
+    let answer = runtime
+        .run_chat_to_terminal(turn.prepared.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(answer.state, "completed");
+    assert!(answer.flow_deliveries.is_empty());
+    let events = runtime.events(&answer.id, 0).unwrap();
+    let message = events
+        .iter()
+        .find(|event| event.event_type == "archmage.final")
+        .unwrap()
+        .payload["message"]
+        .as_str()
+        .unwrap();
+    assert!(message.contains("detached HEAD"));
+    assert!(message.contains("fixture-branch"));
+    assert!(message.contains(answer.workspace.as_ref().unwrap().to_str().unwrap()));
+
+    let turn = runtime
+        .submit_chat_turn(new_chat("Review the local repository"))
+        .await
+        .unwrap();
+    let run_id = turn.prepared.as_ref().unwrap().run_id.clone();
+    assert!(
+        runtime
+            .run_chat_to_terminal(turn.prepared.unwrap())
+            .await
+            .is_err()
+    );
+    let events = runtime.events(&run_id, 0).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type == "attempt.created")
+    );
+    let failure = events
+        .iter()
+        .find(|event| event.event_type == "workflow.failed")
+        .unwrap();
+    assert_eq!(failure.payload["error_code"], "routing_model_failed");
+    assert!(
+        failure.payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("did not finish")
+    );
+    let final_reply = events
+        .iter()
+        .find(|event| event.event_type == "archmage.final")
+        .unwrap();
+    assert!(
+        final_reply.payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("尚未分派 Agent")
+    );
     server.await.unwrap();
 }
 
 #[test]
 fn decisions_require_team_members_and_current_nonblocked_completion_evidence() {
     let mut input = RoutingInput {
+        runtime_facts: BTreeMap::new(),
         task: "Review changes".into(),
         members: vec![RoutingMember {
             capability_id: "reviewer".into(),

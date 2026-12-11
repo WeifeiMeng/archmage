@@ -102,7 +102,8 @@ def main() -> int:
             )
             result = session.run(prompt)
             if result.finish_reason != "completed":
-                raise RuntimeError("DeepSeek Harness turn did not complete")
+                detail = result.final_response if result.finish_reason == "error" else None
+                raise RuntimeError(detail or "DeepSeek Harness turn did not complete")
             text = result.final_response
             if not isinstance(text, str) or not text:
                 raise RuntimeError("DeepSeek Harness returned no final response")
@@ -117,11 +118,15 @@ def main() -> int:
             })
             current_id = None
     except Exception as error:
+        message = str(error)
+        credential = os.environ.get("DEEPSEEK_API_KEY")
+        if credential:
+            message = message.replace(credential, "[redacted]")
         emit({
             "op": "error",
             "id": current_id,
             "code": "bridge_error",
-            "message": str(error)[:512],
+            "message": message[:512],
         })
         return 1
     finally:

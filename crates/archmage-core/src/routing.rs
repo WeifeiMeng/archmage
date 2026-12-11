@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -25,6 +26,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_DECISION_BYTES: usize = 8 * 1024;
 const MAX_ARTIFACT_IDS: usize = 4;
 const MAX_REASON_CHARS: usize = 300;
+const MAX_API_KEY_BYTES: usize = 1024;
 const ROUTING_INSTRUCTIONS: &str = r#"Choose the next action for this Archmage Team run. Return one JSON object:
 {"action":"dispatch","capability_id":"member-id","artifact_ids":[],"reason":"short explanation"},
 {"action":"complete","artifact_ids":["verified-artifact-id"],"reason":"short explanation"}, or
@@ -52,9 +54,15 @@ const CHAT_INSTRUCTIONS: &str = r#"You are Archmage in a group chat. Decide whet
 {"action":"clarify","reason":"why user input is needed","question":"the specific question to ask the user"}
 {"action":"blocked","reason":"the specific blocker to report to the user"}
 If the verified deliveries cover the requested result, answer directly using their evidence. Give the
-answer in the user's language and lead with the result. For example, a Coder delivery identifying
-detached HEAD already answers the current Git branch question. Team membership is never an approval
-chain. Dispatch only for a concrete requirement still unmet. Choose one member from this Team who can
+answer in the user's language and lead with the result. For a question about the attached working
+directory or Git branch, select the workspace fact. For a question about the immediate previous run's
+dispatch or failure, select the previous_run fact. To report a supplied runtime fact, return
+{"action":"answer_from_runtime","fact":"workspace","reason":"why this fact answers the question"}
+with fact set to a key from runtime_facts. Use this only when the current request is asking for facts
+covered by that record. This reads local runtime state without dispatching a member.
+For a request to inspect or review the attached workspace, dispatch a suitable member even when
+deliveries is empty. Team membership is never an approval chain. Dispatch only for a concrete requirement
+still unmet. Choose one member from this Team who can
 resolve it, with an empty artifact list at first dispatch and relevant current evidence on handoffs.
 If only the user can supply the missing input, ask them. If the Team has no useful next step, report
 the blocker. Preserve evidence of tests, changes and limitations. Never claim work based solely on
@@ -77,8 +85,17 @@ pub struct RoutingInput {
     pub task: String,
     pub members: Vec<RoutingMember>,
     pub previous_result: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_facts: BTreeMap<RoutingFact, String>,
     /// Verified deliveries from the current Run, newest first.
     pub deliveries: Vec<RoutingDelivery>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingFact {
+    Workspace,
+    PreviousRun,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,6 +130,10 @@ pub enum RoutingDecision {
         reason: String,
         message: String,
     },
+    AnswerFromRuntime {
+        fact: RoutingFact,
+        reason: String,
+    },
     Clarify {
         reason: String,
         question: String,
@@ -132,15 +153,33 @@ pub enum RoutingError {
         "DeepSeek routing request did not finish successfully. Check connectivity and try again."
     )]
     Unavailable,
+    #[error("DeepSeek rate-limited the routing request (HTTP 429). Try again later.")]
+    RateLimited,
     #[error("DeepSeek rejected the routing request (HTTP {0}). Check the routing model settings.")]
     Rejected(StatusCode),
     #[error("DeepSeek returned an invalid routing decision.")]
     InvalidDecision,
+    #[error("DeepSeek returned an invalid routing response envelope.")]
+    InvalidResponse,
+    #[error("DeepSeek routing output exceeded the response size limit.")]
+    ResponseTooLarge,
+    #[error("DeepSeek did not finish producing a routing decision.")]
+    IncompleteResponse,
+    #[error("DeepSeek selected an action, capability, or evidence unavailable to this run.")]
+    InvalidEvidence,
 }
 
 impl RoutingError {
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unavailable | Self::InvalidDecision)
+        matches!(
+            self,
+            Self::Unavailable
+                | Self::RateLimited
+                | Self::InvalidDecision
+                | Self::InvalidResponse
+                | Self::IncompleteResponse
+                | Self::ResponseTooLarge
+        )
     }
 }
 
@@ -161,9 +200,10 @@ pub struct RoutingConfigStore {
 
 impl RoutingConfigStore {
     pub fn new(archmage_home: impl AsRef<Path>) -> Self {
+        let home = archmage_home.as_ref();
         Self {
-            home: archmage_home.as_ref().to_owned(),
-            credentials: Credentials::system(),
+            home: home.to_owned(),
+            credentials: Credentials::new(home),
             connection_check: Mutex::new(None),
             #[cfg(test)]
             allow_loopback: false,
@@ -173,7 +213,6 @@ impl RoutingConfigStore {
     #[cfg(test)]
     pub(crate) fn new_for_test(archmage_home: impl AsRef<Path>) -> Self {
         Self {
-            credentials: Credentials::memory(),
             allow_loopback: true,
             ..Self::new(archmage_home)
         }
@@ -310,6 +349,7 @@ impl RoutingConfigStore {
                 description: "Synthetic capability for the connection test".into(),
             }],
             previous_result: None,
+            runtime_facts: BTreeMap::new(),
             deliveries: Vec::new(),
         };
         let decision = request(base_url.clone(), model, &key, &input).await?;
@@ -435,11 +475,6 @@ impl RoutingConfigStore {
     }
 
     fn credential(&self, id: &str) -> Result<String, RoutingError> {
-        if Uuid::parse_str(id).is_err() {
-            return Err(RoutingError::Config(
-                "saved credential reference is invalid",
-            ));
-        }
         self.credentials.get(id)
     }
 
@@ -488,7 +523,10 @@ impl RoutingConfigStore {
 }
 
 fn authorization(key: &str) -> Result<header::HeaderValue, RoutingError> {
-    if key.is_empty() || key.len() > 1024 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+    if key.is_empty()
+        || key.len() > MAX_API_KEY_BYTES
+        || !key.bytes().all(|byte| byte.is_ascii_graphic())
+    {
         return Err(RoutingError::Config(
             "the DeepSeek API key has an invalid format",
         ));
@@ -523,10 +561,17 @@ impl RoutingInput {
                 })
                 .collect(),
             previous_result: None,
+            runtime_facts: BTreeMap::new(),
             deliveries: Vec::new(),
         };
         if encode_input(&bounded)?.len() > MAX_INPUT_BYTES {
             return Err(input_too_large());
+        }
+        for (fact, description) in &self.runtime_facts {
+            bounded.runtime_facts.insert(*fact, clip(description, 2048));
+            if encode_input(&bounded)?.len() > MAX_INPUT_BYTES {
+                bounded.runtime_facts.remove(fact);
+            }
         }
         for delivery in self.deliveries.iter().take(32) {
             bounded.deliveries.push(RoutingDelivery {
@@ -613,9 +658,8 @@ async fn request_content(
     if !status.is_success() {
         return Err(match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => RoutingError::Authentication,
-            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => {
-                RoutingError::Unavailable
-            }
+            StatusCode::REQUEST_TIMEOUT => RoutingError::Unavailable,
+            StatusCode::TOO_MANY_REQUESTS => RoutingError::RateLimited,
             status if status.is_server_error() => RoutingError::Unavailable,
             status => RoutingError::Rejected(status),
         });
@@ -628,7 +672,7 @@ async fn request_content(
         .map_err(|_| RoutingError::Unavailable)?
     {
         if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(RoutingError::InvalidDecision);
+            return Err(RoutingError::ResponseTooLarge);
         }
         body.extend_from_slice(&chunk);
     }
@@ -652,13 +696,21 @@ fn response_content(body: &[u8]) -> Result<String, RoutingError> {
     }
     #[derive(Deserialize)]
     struct Message {
-        content: String,
+        content: Option<String>,
     }
     let Envelope { choices: [choice] } =
-        serde_json::from_slice(body).map_err(|_| RoutingError::InvalidDecision)?;
-    let content = choice.message.content.trim();
-    if choice.finish_reason != "stop" || content.len() > MAX_DECISION_BYTES {
-        return Err(RoutingError::InvalidDecision);
+        serde_json::from_slice(body).map_err(|_| RoutingError::InvalidResponse)?;
+    if choice.finish_reason != "stop" {
+        return Err(RoutingError::IncompleteResponse);
+    }
+    let content = choice
+        .message
+        .content
+        .as_deref()
+        .ok_or(RoutingError::InvalidResponse)?
+        .trim();
+    if content.len() > MAX_DECISION_BYTES {
+        return Err(RoutingError::ResponseTooLarge);
     }
     Ok(content.to_owned())
 }
@@ -692,7 +744,9 @@ fn parse_decision(content: &str) -> Result<RoutingDecision, RoutingError> {
             validate_chat_text(question)?;
             (reason, &[][..])
         }
-        RoutingDecision::Blocked { reason } => (reason, &[][..]),
+        RoutingDecision::Blocked { reason } | RoutingDecision::AnswerFromRuntime { reason, .. } => {
+            (reason, &[][..])
+        }
     };
     if reason.trim().is_empty()
         || reason.chars().count() > MAX_REASON_CHARS

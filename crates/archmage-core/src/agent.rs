@@ -1,3 +1,7 @@
+pub(crate) mod credentials;
+
+pub mod onboarding;
+
 use crate::{
     error::{Error, Result},
     provider::{codex, deepseek_harness, qoder},
@@ -194,9 +198,23 @@ pub struct AgentInstance {
     pub enabled: bool,
     pub connection_state: ConnectionState,
     pub discovered_version: Option<String>,
+    pub detected_path: Option<PathBuf>,
+    pub installation_source: Option<String>,
     pub last_verified_at: Option<String>,
     pub last_error: Option<String>,
     pub verification_thread_id: Option<String>,
+    #[serde(default)]
+    pub has_saved_credential: bool,
+    #[serde(skip)]
+    pub(crate) credential_ref: Option<String>,
+}
+
+impl AgentInstance {
+    pub(crate) fn execution_path(&self) -> Option<&std::path::Path> {
+        self.executable_path
+            .as_deref()
+            .or(self.detected_path.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,7 +284,9 @@ impl AgentService {
 
     pub fn delete(&self, id: &str) -> Result<AgentManagementSnapshot> {
         let mut store = self.store()?;
+        let credential = store.agent_instance(id)?.credential_ref;
         store.delete_agent_instance(id)?;
+        credentials::remove(credential.as_deref());
         store.agent_management_snapshot()
     }
 
@@ -285,29 +305,17 @@ impl AgentService {
         if !instance.enabled {
             return Err(Error::Preflight("agent instance is disabled".into()));
         }
-        let discovered = match instance.provider_kind {
-            ProviderKind::Codex => codex::inspect_at(instance.executable_path.as_deref())
-                .await
-                .map(|tools| tools.codex_version),
-            ProviderKind::DeepseekHarness => {
-                deepseek_harness::inspect_at(instance.executable_path.as_deref())
-                    .await
-                    .map(|tools| deepseek_harness::python_version_label(&tools))
-            }
-            ProviderKind::Qoder => qoder::inspect_at(instance.executable_path.as_deref())
-                .await
-                .map(|tools| tools.version),
-            kind => {
-                return Err(Error::Preflight(format!(
-                    "{kind} provider is not supported yet"
-                )));
-            }
-        };
+        let discovered = self
+            .locate_provider(instance.provider_kind, instance.executable_path.as_deref())
+            .await;
         match discovered {
-            Ok(version) => {
+            Ok((path, version)) => {
                 self.store()?.record_agent_observation_if_current(
                     &instance,
-                    AgentObservation::Discovered(&version),
+                    AgentObservation::Located {
+                        version: &version,
+                        path: &path,
+                    },
                 )?;
             }
             Err(_) => {
@@ -346,7 +354,7 @@ impl AgentService {
             )));
         }
 
-        let tools = match codex::inspect_at(instance.executable_path.as_deref()).await {
+        let tools = match codex::inspect_executable_at(instance.execution_path(), false).await {
             Ok(tools) => tools,
             Err(_) => {
                 self.store()?.record_agent_observation_if_current(
@@ -358,23 +366,36 @@ impl AgentService {
         };
         let probes = self.data_root.join("probes").join(id);
         private_directory(&probes)?;
-        match codex::readonly_probe_logged_with_model(&tools, &probes, instance.model.as_deref())
-            .await
-        {
+        let result = match credentials::environment(&instance) {
+            Ok(environment) => {
+                codex::readonly_agent_probe(
+                    &tools,
+                    &probes,
+                    instance.model.as_deref(),
+                    &environment,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(probe) => {
                 self.store()?.record_agent_observation_if_current(
                     &instance,
                     AgentObservation::Ready {
-                        version: &tools.codex_version,
+                        version: &tools.version,
                         thread_id: &probe.thread_id,
                     },
                 )?;
                 self.snapshot()
             }
-            Err(_) => {
+            Err(error) => {
                 self.store()?.record_agent_observation_if_current(
                     &instance,
-                    AgentObservation::Failed("Codex connection verification failed"),
+                    AgentObservation::Failed(credentials::message_or_default(
+                        &error,
+                        "Codex connection verification failed",
+                    )),
                 )?;
                 self.snapshot()
             }
@@ -385,7 +406,7 @@ impl AgentService {
         &self,
         instance: &AgentInstance,
     ) -> Result<AgentManagementSnapshot> {
-        let tools = match deepseek_harness::inspect_at(instance.executable_path.as_deref()).await {
+        let tools = match deepseek_harness::inspect_at(instance.execution_path()).await {
             Ok(tools) => tools,
             Err(_) => {
                 self.store()?.record_agent_observation_if_current(
@@ -420,7 +441,16 @@ impl AgentService {
             max_line_bytes: 1024 * 1024,
             max_stream_bytes: 4 * 1024 * 1024,
             max_result_bytes: 1024 * 1024,
-            environment: std::collections::BTreeMap::new(),
+            environment: match credentials::environment(instance) {
+                Ok(environment) => environment,
+                Err(error) => {
+                    return self.record_verification_failure(
+                        instance,
+                        Some(&error),
+                        "DeepSeek Harness connection verification failed",
+                    );
+                }
+            },
         };
         let result = async {
             let mut sidecar = deepseek_harness::DeepseekHarnessSidecar::start(config).await?;
@@ -452,18 +482,19 @@ impl AgentService {
                     },
                 )?;
             }
-            _ => {
-                self.store()?.record_agent_observation_if_current(
+            result => {
+                return self.record_verification_failure(
                     instance,
-                    AgentObservation::Failed("DeepSeek Harness connection verification failed"),
-                )?;
+                    result.err().as_ref(),
+                    "DeepSeek Harness connection verification failed",
+                );
             }
         }
         self.snapshot()
     }
 
     async fn verify_qoder(&self, instance: &AgentInstance) -> Result<AgentManagementSnapshot> {
-        let tools = match qoder::inspect_at(instance.executable_path.as_deref()).await {
+        let tools = match qoder::inspect_at(instance.execution_path()).await {
             Ok(tools) => tools,
             Err(_) => {
                 self.store()?.record_agent_observation_if_current(
@@ -498,7 +529,16 @@ impl AgentService {
             max_line_bytes: 1024 * 1024,
             max_stream_bytes: 4 * 1024 * 1024,
             max_result_bytes: 1024 * 1024,
-            environment: std::collections::BTreeMap::new(),
+            environment: match credentials::environment(instance) {
+                Ok(environment) => environment,
+                Err(error) => {
+                    return self.record_verification_failure(
+                        instance,
+                        Some(&error),
+                        "Qoder connection verification failed",
+                    );
+                }
+            },
         };
         let result = async {
             let mut session = qoder::QoderSession::start(config).await?;
@@ -529,13 +569,28 @@ impl AgentService {
                     },
                 )?;
             }
-            _ => {
-                self.store()?.record_agent_observation_if_current(
+            result => {
+                return self.record_verification_failure(
                     instance,
-                    AgentObservation::Failed("Qoder connection verification failed"),
-                )?;
+                    result.err().as_ref(),
+                    "Qoder connection verification failed",
+                );
             }
         }
+        self.snapshot()
+    }
+
+    fn record_verification_failure(
+        &self,
+        instance: &AgentInstance,
+        error: Option<&Error>,
+        fallback: &'static str,
+    ) -> Result<AgentManagementSnapshot> {
+        let message = error.map_or(fallback, |error| {
+            credentials::message_or_default(error, fallback)
+        });
+        self.store()?
+            .record_agent_observation_if_current(instance, AgentObservation::Failed(message))?;
         self.snapshot()
     }
 }

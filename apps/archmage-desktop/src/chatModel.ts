@@ -164,14 +164,14 @@ export function runStateLabel(state: string, outcome?: string | null): string {
   } as Record<string, string>)[state] ?? state;
 }
 
-export function runFailureReason(events: RunEvent[], state: string): string | undefined {
+export function runFailure(events: RunEvent[], state: string): { reason: string; time: string } | undefined {
   const newestFirst = [...events].reverse();
   const recovery = newestFirst.find((event) => event.event_type === "workspace.recovery_failed");
-  if (typeof recovery?.payload.reason === "string") return recovery.payload.reason;
+  if (typeof recovery?.payload.reason === "string") return { reason: recovery.payload.reason, time: recovery.created_at };
   if (state !== "failed" && state !== "blocked" && state !== "interrupted") return;
   for (const event of newestFirst) {
     if (event.event_type === "agent.progress") continue;
     const reason = event.payload.reason ?? event.payload.error ?? event.payload.error_code;
-    if (typeof reason === "string" && reason.trim()) return reason;
+    if (typeof reason === "string" && reason.trim()) return { reason, time: event.created_at };
   }
 }

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatHome } from "./ChatHome";
+import type { ChatTurnResponse } from "./chatModel";
 
 const { api, open, confirm } = vi.hoisted(() => ({
   api: {
@@ -28,6 +29,16 @@ const existingChat = { id: "chat-1", title: "导出脚本", folder: "/scripts", 
 const scriptsProject = { id: "project-scripts", name: "脚本工具", folder: "/scripts", workspaceKind: "folder" };
 const props = { active: true, onSettings: vi.fn(), onManageTeams: vi.fn(), onManageCapabilities: vi.fn(), onOpenRun: vi.fn(), onReturnToChat: vi.fn() };
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   api.listChats.mockResolvedValue([existingChat]);
@@ -46,6 +57,58 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("chat task home", () => {
+  it("shows a new message before submission or history finishes and reconciles it only once", async () => {
+    const response = deferred<ChatTurnResponse>();
+    const history = deferred<Array<typeof existingChat>>();
+    api.listProjects.mockResolvedValue([scriptsProject]);
+    api.submitChatTurn.mockReturnValue(response.promise);
+    render(<ChatHome {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: "在 脚本工具 中新建对话" }));
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "任务消息" });
+    const goal = "立即显示第一条任务";
+    fireEvent.change(input, { target: { value: goal } });
+    const button = screen.getByRole<HTMLButtonElement>("button", { name: "发送任务" });
+    await waitFor(() => expect(button.disabled).toBe(false));
+    api.listChats.mockReturnValue(history.promise);
+    fireEvent.click(button);
+
+    expect(within(screen.getByRole("region", { name: "群聊消息" })).getByText(goal)).toBeTruthy();
+    expect(screen.getByText("正在发送")).toBeTruthy();
+    expect(input.value).toBe("");
+    expect(input.disabled).toBe(false);
+    fireEvent.change(input, { target: { value: "下一条草稿" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(api.submitChatTurn).toHaveBeenCalledTimes(1);
+
+    await act(async () => response.resolve({ status: "accepted", chatId: "new-chat", runId: "run-new" }));
+    expect(screen.getByText("已发送")).toBeTruthy();
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "任务消息" }).value).toBe("下一条草稿");
+    expect(within(screen.getByRole("region", { name: "群聊消息" })).getAllByText(goal)).toHaveLength(1);
+    const requestId = api.submitChatTurn.mock.calls[0][0].requestId;
+    await act(async () => history.resolve([{
+      ...existingChat, id: "new-chat",
+      turns: [{ ...lastTurn, requestId, runId: "run-new", goal }],
+    }]));
+    expect(screen.queryByText("已发送")).toBeNull();
+    expect(within(screen.getByRole("region", { name: "群聊消息" })).getAllByText(goal)).toHaveLength(1);
+  });
+
+  it("keeps a newer draft and shows the reason on a failed optimistic message", async () => {
+    const response = deferred<ChatTurnResponse>();
+    api.submitChatTurn.mockReturnValue(response.promise);
+    render(<ChatHome {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "任务消息" });
+    fireEvent.change(input, { target: { value: "本次提交" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(screen.getByText("本次提交")).toBeTruthy();
+    fireEvent.change(input, { target: { value: "新草稿" } });
+    await act(async () => response.reject("工作区暂不可用"));
+    expect(screen.getByText("发送失败")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toBe("工作区暂不可用");
+    expect(input.value).toBe("新草稿");
+  });
+
   it("removes a selected project chat after confirmation and returns to the same project", async () => {
     api.listProjects.mockResolvedValue([scriptsProject]);
     api.listChats.mockResolvedValue([{ ...existingChat, projectId: scriptsProject.id }]);
@@ -196,6 +259,22 @@ describe("chat task home", () => {
     expect(api.submitChatTurn.mock.calls[1][0]).toEqual({ ...api.submitChatTurn.mock.calls[0][0], confirmation: "proof" });
   });
 
+  it("restores the submitted draft when continuation confirmation is declined", async () => {
+    api.submitChatTurn.mockResolvedValue({ status: "confirmation_required", reason: "基于现有改动继续？", confirmation: "proof" });
+    const choice = deferred<boolean>();
+    confirm.mockReturnValue(choice.promise);
+    render(<ChatHome {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "任务消息" });
+    fireEvent.change(input, { target: { value: "接着修复" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+    expect(await screen.findByText("等待确认")).toBeTruthy();
+    await act(async () => choice.resolve(false));
+    expect(screen.queryByText("等待确认")).toBeNull();
+    expect(input.value).toBe("接着修复");
+    expect(api.submitChatTurn).toHaveBeenCalledTimes(1);
+  });
+
   it("shows persisted routing decisions and their delivery in the conversation", async () => {
     api.snapshot.mockResolvedValue({
       id: "run-1", state: "completed", team: { graph: { mode: "routed" } },
@@ -237,7 +316,7 @@ describe("chat task home", () => {
     expect(screen.queryByText("等待 Capability 回复")).toBeNull();
   });
 
-  it("keeps uncommitted Agent output and failures in execution details", async () => {
+  it.each([undefined, "核对回归测试"])("shows useful execution details with plan %s", async (plan) => {
     api.listChats.mockResolvedValue([{ ...existingChat, turns: [{ ...lastTurn, state: "running", readyForContinuation: false }] }]);
     api.snapshot.mockResolvedValue({
       id: "run-1", state: "running", team: { graph: { mode: "routed" } }, capabilityConfigurations: {},
@@ -246,18 +325,49 @@ describe("chat task home", () => {
     api.events.mockResolvedValue([
       { sequence: 1, event_type: "node.failed", node_id: "node-1", attempt_id: "aborted", payload: { reason: "连接已断开" } },
       { sequence: 2, event_type: "node.started", node_id: "node-1", attempt_id: "active", payload: {} },
-      { sequence: 3, event_type: "agent.progress", node_id: "node-1", attempt_id: "active", payload: { kind: "tool", label: "Shell", text: "运行检查" } },
+      { sequence: 3, event_type: "agent.progress", node_id: "node-1", attempt_id: "active", payload: { kind: "status", label: "Turn started", status: "running" } },
+      { sequence: 4, event_type: "agent.progress", node_id: "node-1", attempt_id: "active", payload: { kind: "tool", label: "Run command", status: "failed" } },
+      { sequence: 5, event_type: "agent.progress", node_id: "node-1", attempt_id: "active", payload: { kind: "tool", label: "File changes", status: "completed" } },
+      { sequence: 6, event_type: "agent.progress", node_id: "node-1", attempt_id: "active", payload: { kind: "message", label: "Agent message", text: "正在检查改动" } },
+      ...(plan ? [
+        { sequence: 7, event_type: "agent.progress", node_id: "node-1", attempt_id: "active", payload: { kind: "plan", label: "Plan updated", text: "读取原始任务" } },
+        { sequence: 8, event_type: "agent.progress", node_id: "node-1", attempt_id: "active", payload: { kind: "plan", label: "Plan updated", text: plan } },
+      ] : []),
     ]);
     render(<ChatHome {...props} />);
     fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
     expect(await screen.findByText("Coder 正在执行")).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Coder 的回复" })).toBeNull();
-    expect(screen.queryByText("运行检查", { exact: false })).toBeNull();
+    expect(screen.queryByText("正在检查改动")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "查看执行详情" }));
-    expect(screen.getByText("Shell · 运行检查")).toBeTruthy();
+    expect(screen.getByText("正在检查改动")).toBeTruthy();
+    expect(screen.queryAllByText(/Turn started|Run command|File changes|计划和执行活动|读取原始任务/)).toHaveLength(0);
+    if (plan) {
+      expect(screen.getByRole("heading", { name: "执行计划" })).toBeTruthy();
+      expect(screen.getByText(plan)).toBeTruthy();
+    } else {
+      expect(screen.queryByRole("heading", { name: "执行计划" })).toBeNull();
+    }
     fireEvent.click(screen.getByRole("button", { name: "运行详情" }));
     fireEvent.click(screen.getByText("Coder · 失败"));
     expect(screen.getByText("连接已断开")).toBeTruthy();
+  });
+
+  it("keeps a routing failure visible in run details after the closing message", async () => {
+    api.listChats.mockResolvedValue([{ ...existingChat, turns: [{ ...lastTurn, state: "failed" }] }]);
+    api.snapshot.mockResolvedValue({ id: "run-1", state: "failed", nodes: [], capabilityConfigurations: {} });
+    api.events.mockResolvedValue([
+      { sequence: 1, event_type: "routing.started", payload: { sequence: 1 } },
+      { sequence: 2, event_type: "workflow.failed", created_at: "2026-12-11T08:23:31Z", payload: { reason: "路由模型响应被截断。" } },
+      { sequence: 3, event_type: "archmage.final", payload: { message: "首轮路由失败，尚未分派 Agent。" } },
+    ]);
+
+    render(<ChatHome {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^导出脚本/ }));
+    expect(await screen.findByText("首轮路由失败，尚未分派 Agent。")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "运行详情" }));
+    expect(screen.getByText("路由模型响应被截断。").closest("[hidden]")).toBeNull();
+    expect(screen.getByRole("time").getAttribute("datetime")).toBe("2026-12-11T08:23:31Z");
   });
 
   it.each([

@@ -21,6 +21,7 @@ use tokio::sync::{Mutex, Notify};
 pub struct SidecarKey {
     pub run_id: String,
     pub capability: String,
+    credential_revision: Option<String>,
 }
 
 impl SidecarKey {
@@ -28,7 +29,13 @@ impl SidecarKey {
         Self {
             run_id: run_id.into(),
             capability: capability.into(),
+            credential_revision: None,
         }
+    }
+
+    pub(crate) fn with_credential(mut self, revision: Option<String>) -> Self {
+        self.credential_revision = revision;
+        self
     }
 }
 
@@ -277,26 +284,36 @@ impl ProviderPool {
     }
 
     pub async fn cancel_run(&self, run_id: &str) -> Result<()> {
-        let keys = self
+        let entries = self
             .entries
             .lock()
             .await
-            .keys()
-            .filter(|key| key.run_id == run_id)
-            .cloned()
+            .iter()
+            .filter(|(key, _)| key.run_id == run_id)
+            .map(|(_, slot)| slot.clone())
             .collect::<Vec<_>>();
-        for key in keys {
-            self.cancel_capability(&key.run_id, &key.capability).await?;
+        for entry in entries {
+            Self::cancel_entry(&entry).await?;
         }
         Ok(())
     }
 
     pub async fn cancel_capability(&self, run_id: &str, capability: &str) -> Result<()> {
-        let key = SidecarKey::new(run_id, capability);
-        let entry = self.entries.lock().await.get(&key).cloned();
-        let Some(entry) = entry else {
-            return Ok(());
-        };
+        let entries = self
+            .entries
+            .lock()
+            .await
+            .iter()
+            .filter(|(key, _)| key.run_id == run_id && key.capability == capability)
+            .map(|(_, slot)| slot.clone())
+            .collect::<Vec<_>>();
+        for entry in entries {
+            Self::cancel_entry(&entry).await?;
+        }
+        Ok(())
+    }
+
+    async fn cancel_entry(entry: &PoolSlot) -> Result<()> {
         entry.cancelled.store(true, Ordering::Release);
         entry.cancel_notify.notify_one();
         let qoder_cancel = entry.qoder_cancel.lock().await.clone();

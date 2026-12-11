@@ -4,7 +4,7 @@ use crate::{
     process::ProcessIdentity,
     provider::{codex, progress::ProviderProgress},
 };
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, sync::Mutex, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderLifecycle {
@@ -48,6 +48,16 @@ pub(crate) async fn invoke_in_workspace(
     folder: bool,
     observer: impl FnMut(ProviderLifecycle) -> Result<()> + Send,
 ) -> Result<ProviderOutcome> {
+    invoke_with_environment(execution, prompt, folder, BTreeMap::new(), observer).await
+}
+
+pub(crate) async fn invoke_with_environment(
+    execution: &ProviderExecution,
+    prompt: &[u8],
+    folder: bool,
+    environment: BTreeMap<OsString, OsString>,
+    observer: impl FnMut(ProviderLifecycle) -> Result<()> + Send,
+) -> Result<ProviderOutcome> {
     let observer = Mutex::new(observer);
     match execution.provider_kind {
         ProviderKind::Codex => {
@@ -61,6 +71,7 @@ pub(crate) async fn invoke_in_workspace(
                 execution.sandbox,
             );
             invocation.model = execution.model.clone();
+            invocation.environment = environment;
             invocation.deadline = execution.deadline;
             invocation.max_line_bytes = execution.max_line_bytes;
             invocation.max_stream_bytes = execution.max_stream_bytes;

@@ -2,7 +2,7 @@ import { ChevronRight, LoaderCircle, Square } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import { api } from "./api";
 import { ArchmageReply, CapabilityReply, ExecutionDetails, ExecutionDetailContent, capabilityForAttempt } from "./ChatCapabilityReply";
-import { attemptReplies, runFailureReason, runStateLabel, type ChatTurn, type WorkspaceKind } from "./chatModel";
+import { attemptReplies, runFailure, runStateLabel, type ChatTurn, type WorkspaceKind } from "./chatModel";
 import { isActive } from "./model";
 import { capabilityReplyId, RoutingProgress, routingStatus } from "./RoutingProgress";
 import { useRunActivity } from "./useRunActivity";
@@ -12,6 +12,22 @@ type ChatTurnMessageProps = {
   workspaceKind: WorkspaceKind;
   onRefresh: () => void;
 };
+
+export function ChatUserMessage({ goal, teamName, state, label }: {
+  goal: string;
+  teamName: string;
+  state: string;
+  label: string;
+}) {
+  return <div className="chat-task">
+    <div className="chat-task-meta">
+      <strong>你</strong>
+      <span>{teamName}</span>
+      <span><i className={`status-dot ${state}`} />{label}</span>
+    </div>
+    <p>{goal}</p>
+  </div>;
+}
 
 export function ChatTurnMessage({ turn, workspaceKind, onRefresh }: ChatTurnMessageProps) {
   const running = isActive(turn.state);
@@ -37,7 +53,7 @@ export function ChatTurnMessage({ turn, workspaceKind, onRefresh }: ChatTurnMess
   const finalLabel = finalKind === "clarification" ? "Archmage 的提问"
     : finalKind === "blocked" ? "Archmage 的阻塞说明" : "Archmage 最终答复";
   const finalBadge = finalKind === "clarification" ? "需要补充" : finalKind === "blocked" ? "阻塞说明" : "最终答复";
-  const reason = activity && runFailureReason(activity.events, turn.state);
+  const failure = activity && runFailure(activity.events, turn.state);
   const currentRoutingStatus = activity && routingStatus(activity.snapshot, activity.events);
   const activeName = activity && activeAttempt && capabilityForAttempt(activity.snapshot, activeAttempt).name;
 
@@ -56,14 +72,7 @@ export function ChatTurnMessage({ turn, workspaceKind, onRefresh }: ChatTurnMess
   }
 
   return <article className="chat-turn" id={`turn-${turn.runId}`}>
-    <div className="chat-task">
-      <div className="chat-task-meta">
-        <strong>你</strong>
-        <span>{turn.teamName}</span>
-        <span><i className={`status-dot ${turn.state}`} />{runStateLabel(turn.state, turn.outcome)}</span>
-      </div>
-      <p>{turn.goal}</p>
-    </div>
+    <ChatUserMessage goal={turn.goal} teamName={turn.teamName} state={turn.state} label={runStateLabel(turn.state, turn.outcome)} />
     {activity && messages.map((reply) => (
       <CapabilityReply key={reply.attemptId} reply={reply} {...activity} workspaceKind={workspaceKind} />
     ))}
@@ -76,7 +85,7 @@ export function ChatTurnMessage({ turn, workspaceKind, onRefresh }: ChatTurnMess
       </p>
       {activity && activeAttempt && <ExecutionDetails key={activeAttempt.attemptId} reply={activeAttempt} {...activity} workspaceKind={workspaceKind} />}
     </div>}
-    {reason && !finalText && <p className="chat-turn-status chat-turn-reason">{reason}</p>}
+    {failure && !finalText && <p className="chat-turn-status chat-turn-reason">{failure.reason}</p>}
     {error && <p className="chat-turn-status" role="alert">{error}<button className="chat-action" onClick={() => void refresh()}>重试读取</button></p>}
     {actionError && <p className="chat-turn-status" role="alert">{actionError}</p>}
     {!running && !turn.readyForContinuation && !finalText && ["completed", "blocked", "failed"].includes(turn.state)
@@ -93,6 +102,11 @@ export function ChatTurnMessage({ turn, workspaceKind, onRefresh }: ChatTurnMess
     </div>
     <div id={detailsId} hidden={!showRunDetails} className="chat-inline-details chat-run-details">
       {showRunDetails && <>
+        {failure && <section>
+          <h4>运行原因</h4>
+          <p>{failure.reason}</p>
+          {failure.time && <time dateTime={failure.time}>{new Date(failure.time).toLocaleTimeString()}</time>}
+        </section>}
         {activity && <RoutingProgress snapshot={activity.snapshot} events={activity.events} results={activity.results} linkResults compact />}
         {activity && otherAttempts.length > 0 && <section>
           <h4>异常与未交付的执行</h4>

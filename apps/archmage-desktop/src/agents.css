@@ -117,7 +117,7 @@
 .agent-enabled input { min-height: auto; width: 16px; height: 16px; padding: 0; accent-color: var(--accent); }
 .agent-enabled span { color: var(--muted); font-weight: 400; }
 .agent-facts { display: flex; gap: 14px 28px; flex-wrap: wrap; margin-top: 14px; color: var(--subtle-text); font-size: 11px; }
-.agent-facts span, .agent-facts strong { display: block; }
+.agent-facts span, .agent-facts strong { display: block; min-width: 0; overflow-wrap: anywhere; }
 .agent-facts strong { color: var(--text); margin-top: 3px; font-size: 12.5px; font-weight: 550; font-variant-numeric: tabular-nums; }
 .inline-agent-error { display: flex; align-items: center; gap: 7px; color: var(--danger); font-size: 12px; margin: 14px 0 0; }
 .agent-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
@@ -209,3 +209,33 @@
   .agent-install-guide-actions button { width: 100%; }
   .agent-routing-handoff { align-items: flex-start; flex-direction: column; }
 }
+
+.agent-install-action {
+  color: var(--primary-text);
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.agent-install-action:hover:not(:disabled) { background: var(--accent); border-color: var(--accent); filter: brightness(1.08); }
+.agent-provider-progress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+}
+.agent-provider-progress p { display: flex; align-items: center; gap: 8px; margin: 0; }
+.agent-provider-message { margin: 0 2px; font-size: 13px; overflow-wrap: anywhere; }
+.agent-authentication {
+  margin-top: 14px;
+  padding: 0 14px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  background: var(--surface);
+}
+.agent-authentication .agent-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); }

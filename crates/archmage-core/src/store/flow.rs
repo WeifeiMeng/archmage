@@ -1,4 +1,7 @@
-use super::{Store, transitions::event};
+use super::{
+    Store,
+    transitions::{event, failure_payload},
+};
 use crate::error::{Error, Result};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -99,6 +102,16 @@ impl Store {
     }
 
     pub fn fail_flow_run(&mut self, run: &str, generation: i64, code: &str) -> Result<()> {
+        self.fail_flow_run_with_reason(run, generation, code, None)
+    }
+
+    pub(crate) fn fail_flow_run_with_reason(
+        &mut self,
+        run: &str,
+        generation: i64,
+        code: &str,
+        reason: Option<String>,
+    ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -116,14 +129,11 @@ impl Store {
             [run],
         )?;
         tx.execute("UPDATE flow_deliveries SET state='skipped_due_failure' WHERE run_id=?1 AND state='queued'", [run])?;
-        event(
-            &tx,
-            run,
-            "workflow.failed",
-            None,
-            None,
-            json!({"error_code":code}),
-        )?;
+        let mut payload = failure_payload(Some(code));
+        if let Some(reason) = reason {
+            payload["reason"] = json!(reason);
+        }
+        event(&tx, run, "workflow.failed", None, None, payload)?;
         tx.commit()?;
         Ok(())
     }

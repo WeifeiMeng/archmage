@@ -103,7 +103,9 @@ export function ArchmageLlmSettings() {
             onChange={(event) => { setModel(event.target.value); resetTest(); }} /></label>
           <label>API Key<input type="password" value={apiKey} required={!saved.hasApiKey} autoComplete="new-password" aria-describedby="archmage-llm-key-help"
             onChange={(event) => { setApiKey(event.target.value); resetTest(); }} /></label>
-          <small id="archmage-llm-key-help">{saved.hasApiKey ? "留空会沿用已保存的 API Key。" : "API Key 保存在本机凭据存储中。"}</small>
+          <small id="archmage-llm-key-help">{saved.hasApiKey ? "留空会沿用 Archmage 已保存的 API Key。"
+            : saved !== defaults ? "请重新输入 API Key，测试连接后保存到 Archmage。"
+            : "API Key 保存在 Archmage 的本地应用数据目录中。"}</small>
         </fieldset>
         <div className="settings-llm-actions">
           <button type="button" disabled={Boolean(pending) || !canSubmit} onClick={() => void submit("test")}>

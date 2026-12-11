@@ -1,4 +1,5 @@
 use crate::{
+    agent::{ProviderKind, credentials},
     error::{Error, Result},
     process::{
         Captured, OwnedPipedProcess, ProcessIdentity, cancel_process, capture,
@@ -478,7 +479,8 @@ impl QoderSession {
                 }
                 Err(_) => return Err(Error::TimedOut),
             };
-        write_private(&self.stderr_path, &stderr)?;
+        let secret = credentials::secret(&self.config.environment, ProviderKind::Qoder);
+        write_private(&self.stderr_path, &credentials::redact(&stderr, secret))?;
         if status.success() {
             Ok(())
         } else {
@@ -540,6 +542,9 @@ impl QoderSession {
             }
             if frame_method.is_none() {
                 if let Some(error) = frame.get("error") {
+                    if error.get("code").and_then(Value::as_i64) == Some(-32000) {
+                        return Err(Error::Preflight(credentials::AUTH_REQUIRED.into()));
+                    }
                     return Ok(Err(error.clone()));
                 }
                 return Ok(Ok(frame.get("result").cloned().ok_or_else(|| {
@@ -589,7 +594,13 @@ impl QoderSession {
         };
         if count == 0 {
             if let Ok((_, stderr)) = self.process.wait().await {
-                let _ = write_private(&self.stderr_path, &stderr);
+                let secret = credentials::secret(&self.config.environment, ProviderKind::Qoder);
+                let _ = write_private(&self.stderr_path, &credentials::redact(&stderr, secret));
+                if let Some(summary) =
+                    credentials::failure_summary(&String::from_utf8_lossy(&stderr))
+                {
+                    return Err(Error::Preflight(summary.into()));
+                }
             }
             return Err(Error::Preflight(
                 "Qoder ACP process exited before responding".into(),
@@ -602,7 +613,8 @@ impl QoderSession {
         if self.stream_bytes > self.config.max_stream_bytes {
             return Err(Error::Limit("Qoder ACP stream limit exceeded".into()));
         }
-        serde_json::from_slice(&line)
+        let secret = credentials::secret(&self.config.environment, ProviderKind::Qoder);
+        serde_json::from_slice(&credentials::redact(&line, secret))
             .map_err(|_| Error::Preflight("invalid Qoder ACP JSON-RPC frame".into()))
     }
 

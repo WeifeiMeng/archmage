@@ -67,13 +67,14 @@ describe("Agent Management browser preview", () => {
     const html = renderToStaticMarkup(
       <AgentManagementContent
         snapshot={snapshot}
-        busy={null}
         addingProvider="deepseek_harness"
         guidance={guidance}
         activeGuide={null}
         onOpenGuidance={() => undefined}
         onCloseGuidance={() => undefined}
-        onRefreshGuidance={async () => undefined}
+        onOnboard={async () => true}
+        onCancelInstall={() => undefined}
+        onAuthenticate={async () => true}
         onToggleAdding={() => undefined}
         onRun={async () => true}
         onOpenCapabilities={() => undefined}
@@ -93,13 +94,14 @@ describe("Agent Management browser preview", () => {
     const html = renderToStaticMarkup(
       <AgentManagementContent
         snapshot={{ ...snapshot, adapters: [...snapshot.adapters, { kind: "qoder", displayName: "Qoder", supported: true }] }}
-        busy={null}
         addingProvider="qoder"
         guidance={guidance}
         activeGuide={null}
         onOpenGuidance={() => undefined}
         onCloseGuidance={() => undefined}
-        onRefreshGuidance={async () => undefined}
+        onOnboard={async () => true}
+        onCancelInstall={() => undefined}
+        onAuthenticate={async () => true}
         onToggleAdding={() => undefined}
         onRun={async () => true}
         onOpenCapabilities={() => undefined}
@@ -110,20 +112,21 @@ describe("Agent Management browser preview", () => {
     expect(html).toContain("Qoder Agent");
     expect(html).toContain("显式扩展配置");
     expect(html).toContain("mcpServers");
-    expect(html).toContain("Archmage 不保存 Token");
+    expect(html).toContain("或为此实例配置个人访问令牌");
   });
 
   it("shows platform guidance for a missing provider without executing it", () => {
     const html = renderToStaticMarkup(
       <AgentManagementContent
         snapshot={{ ...snapshot, instances: [], bindings: [] }}
-        busy={null}
         addingProvider={null}
         guidance={guidance}
-        activeGuide={{ provider: "codex" }}
+        activeGuide="codex"
         onOpenGuidance={() => undefined}
         onCloseGuidance={() => undefined}
-        onRefreshGuidance={async () => undefined}
+        onOnboard={async () => true}
+        onCancelInstall={() => undefined}
+        onAuthenticate={async () => true}
         onToggleAdding={() => undefined}
         onRun={async () => true}
         onOpenCapabilities={() => undefined}
@@ -140,33 +143,35 @@ describe("Agent Management browser preview", () => {
     const html = renderToStaticMarkup(
       <AgentManagementContent
         snapshot={snapshot}
-        busy={null}
         addingProvider={null}
         guidance={guidance}
         activeGuide={null}
         onOpenGuidance={() => undefined}
         onCloseGuidance={() => undefined}
-        onRefreshGuidance={async () => undefined}
+        onOnboard={async () => true}
+        onCancelInstall={() => undefined}
+        onAuthenticate={async () => true}
         onToggleAdding={() => undefined}
         onRun={async () => true}
         onOpenCapabilities={() => undefined}
       />,
     );
 
-    expect(html.match(/>安装指引</g)).toHaveLength(1);
+    expect(html.match(/>安装指引</g)).toHaveLength(2);
   });
 
   it("explains unsupported DSH platforms without offering an invalid command", () => {
     const html = renderToStaticMarkup(
       <AgentManagementContent
         snapshot={snapshot}
-        busy={null}
         addingProvider={null}
         guidance={guidance}
-        activeGuide={{ provider: "deepseek_harness" }}
+        activeGuide="deepseek_harness"
         onOpenGuidance={() => undefined}
         onCloseGuidance={() => undefined}
-        onRefreshGuidance={async () => undefined}
+        onOnboard={async () => true}
+        onCancelInstall={() => undefined}
+        onAuthenticate={async () => true}
         onToggleAdding={() => undefined}
         onRun={async () => true}
         onOpenCapabilities={() => undefined}
@@ -186,13 +191,14 @@ describe("Agent Management browser preview", () => {
     const html = renderToStaticMarkup(
       <AgentManagementContent
         snapshot={failedSnapshot}
-        busy={null}
         addingProvider={null}
         guidance={guidance}
         activeGuide={null}
         onOpenGuidance={() => undefined}
         onCloseGuidance={() => undefined}
-        onRefreshGuidance={async () => undefined}
+        onOnboard={async () => true}
+        onCancelInstall={() => undefined}
+        onAuthenticate={async () => true}
         onToggleAdding={() => undefined}
         onRun={async () => true}
         onOpenCapabilities={() => undefined}

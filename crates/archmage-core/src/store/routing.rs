@@ -129,6 +129,7 @@ impl Store {
             json!({"sequence": sequence, "modelVersion": model_version, "inputArtifactIds":inputs, "triggerAttemptId":trigger, "decision": decision}),
         )?;
         match decision {
+            RoutingDecision::AnswerFromRuntime { .. } => return Err(Error::Conflict),
             RoutingDecision::Dispatch { capability_id, .. } => {
                 let member: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM node_runs WHERE run_id=?1 AND node_key=?2)",

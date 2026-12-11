@@ -352,7 +352,17 @@ impl Runtime {
             CapabilityKind::Coder | CapabilityKind::Tester => Sandbox::WorkspaceWrite,
         };
         let folder_baseline = workspace.folder_baseline(sandbox == Sandbox::WorkspaceWrite)?;
-        let outcome = if matches!(
+        let auth_identity = crate::agent::credentials::execution_identity(
+            store,
+            &binding.agent_instance_id,
+            binding.provider_kind,
+        )?;
+        let environment =
+            crate::agent::credentials::run_environment(store, auth_identity.as_ref())?;
+        let credential_revision = auth_identity
+            .as_ref()
+            .and_then(|identity| identity.credential_ref.clone());
+        let result = if matches!(
             binding.provider_kind,
             ProviderKind::DeepseekHarness | ProviderKind::Qoder
         ) {
@@ -369,10 +379,11 @@ impl Runtime {
                     .join(run_id)
                     .join(kind.key()),
                 &self.config,
+                environment,
             )?;
             self.provider_pool
                 .invoke_main(
-                    SidecarKey::new(run_id, kind.key()),
+                    SidecarKey::new(run_id, kind.key()).with_credential(credential_revision),
                     session,
                     attempt_id,
                     &context.rendered,
@@ -389,7 +400,7 @@ impl Runtime {
                         }
                     },
                 )
-                .await?
+                .await
         } else {
             let invocation = provider_execution(
                 binding,
@@ -400,10 +411,11 @@ impl Runtime {
                 sandbox,
                 &self.config,
             );
-            executor::invoke_in_workspace(
+            executor::invoke_with_environment(
                 &invocation,
                 &context.rendered,
                 workspace.is_folder(),
+                environment,
                 |event| match event {
                     ProviderLifecycle::Spawned(identity) => store.attach_attempt_process(
                         attempt_id,
@@ -416,9 +428,17 @@ impl Runtime {
                     }
                 },
             )
-            .await?
+            .await
         };
 
+        if let Err(error) = &result {
+            crate::agent::credentials::record_run_auth_failure(
+                store,
+                auth_identity.as_ref(),
+                error,
+            )?;
+        }
+        let outcome = result?;
         if workspace_record.directory_identity.is_some() {
             ExecutionWorkspace::open(&workspace_record)?;
         }
@@ -483,6 +503,7 @@ pub(super) fn dsh_sidecar_config(
     permission_mode: PermissionMode,
     session_root: std::path::PathBuf,
     config: &crate::config::Config,
+    environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Result<SidecarConfig> {
     Ok(SidecarConfig {
         python_binary: binding
@@ -507,7 +528,7 @@ pub(super) fn dsh_sidecar_config(
         max_line_bytes: config.max_line_bytes,
         max_stream_bytes: config.max_stream_bytes,
         max_result_bytes: config.max_result_bytes,
-        environment: std::collections::BTreeMap::new(),
+        environment,
     })
 }
 
@@ -517,6 +538,7 @@ pub(super) fn qoder_session_config(
     diagnostics_dir: std::path::PathBuf,
     sandbox: Sandbox,
     config: &crate::config::Config,
+    environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Result<QoderSessionConfig> {
     Ok(QoderSessionConfig {
         binary: binding
@@ -536,7 +558,7 @@ pub(super) fn qoder_session_config(
         max_line_bytes: config.max_line_bytes,
         max_stream_bytes: config.max_stream_bytes,
         max_result_bytes: config.max_result_bytes,
-        environment: std::collections::BTreeMap::new(),
+        environment,
     })
 }
 
@@ -547,6 +569,7 @@ pub(super) fn persistent_provider_config(
     sandbox: Sandbox,
     session_root: std::path::PathBuf,
     config: &crate::config::Config,
+    environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> Result<ProviderSessionConfig> {
     match binding.provider_kind {
         ProviderKind::DeepseekHarness => Ok(dsh_sidecar_config(
@@ -556,11 +579,18 @@ pub(super) fn persistent_provider_config(
             permission_mode(sandbox),
             session_root,
             config,
+            environment,
         )?
         .into()),
-        ProviderKind::Qoder => {
-            Ok(qoder_session_config(binding, repository, diagnostics_dir, sandbox, config)?.into())
-        }
+        ProviderKind::Qoder => Ok(qoder_session_config(
+            binding,
+            repository,
+            diagnostics_dir,
+            sandbox,
+            config,
+            environment,
+        )?
+        .into()),
         kind => Err(Error::Preflight(format!(
             "{kind} does not use a persistent provider session"
         ))),
@@ -790,6 +820,8 @@ pub(super) fn error_code(error: &Error) -> &'static str {
         Error::Storage(_) => "storage_failed",
         Error::Conflict => "state_conflict",
         Error::Preflight(_) => "preflight_failed",
+        Error::CodexUsageLimit => crate::error::CODEX_USAGE_LIMIT_CODE,
+        Error::Routing(_) => "routing_model_failed",
         Error::Spawn(_) => "spawn_failed",
         Error::TimedOut => "timed_out",
         Error::Limit(_) => "resource_limit",

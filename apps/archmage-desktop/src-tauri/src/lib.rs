@@ -1,7 +1,8 @@
 mod agent_install;
+mod agent_onboarding;
 
 use archmage_core::{
-    agent::{AgentInstanceInput, AgentManagementSnapshot},
+    agent::{AgentInstanceInput, AgentManagementSnapshot, ProviderKind},
     capability::{
         CapabilityConfiguration, CapabilityConfigurationInput, CapabilityManagementSnapshot,
         CustomCapabilityInput, WorkspaceAccess,
@@ -25,6 +26,7 @@ use tauri::{Emitter, Manager, State};
 
 struct AppState {
     runtime: Runtime,
+    onboarding: agent_onboarding::Onboarding,
     active_runs: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -98,6 +100,49 @@ struct RunEventSignal {
 #[tauri::command]
 async fn list_agent_install_guidance() -> Vec<agent_install::AgentInstallGuidance> {
     agent_install::list().await
+}
+
+#[tauri::command]
+async fn onboard_agent(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    provider_kind: ProviderKind,
+    install: bool,
+    force: bool,
+) -> Result<AgentManagementSnapshot, String> {
+    state
+        .onboarding
+        .run(
+            app,
+            state.runtime.agent_service(),
+            provider_kind,
+            install,
+            force,
+        )
+        .await
+}
+
+#[tauri::command]
+fn cancel_agent_onboarding(state: State<'_, AppState>, provider_kind: ProviderKind) {
+    state.onboarding.cancel(provider_kind);
+}
+
+#[tauri::command]
+async fn authenticate_agent(
+    state: State<'_, AppState>,
+    agent_instance_id: String,
+    credential: Option<String>,
+) -> Result<AgentManagementSnapshot, String> {
+    let service = state.runtime.agent_service();
+    match credential {
+        Some(value) => service.save_credential(&agent_instance_id, &value),
+        None => service.login_native(&agent_instance_id).await,
+    }
+    .map_err(|error| error.to_string())?;
+    service
+        .verify(&agent_instance_id)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -475,6 +520,7 @@ pub fn run() {
             let recovered = runtime.recover_chat_runs()?;
             let state = AppState {
                 runtime,
+                onboarding: agent_onboarding::Onboarding::default(),
                 active_runs: Arc::new(Mutex::new(HashSet::new())),
             };
             for prepared in recovered {
@@ -494,6 +540,9 @@ pub fn run() {
             archmage_llm_save,
             archmage_llm_test,
             list_agent_install_guidance,
+            onboard_agent,
+            cancel_agent_onboarding,
+            authenticate_agent,
             get_agent_management,
             save_agent_instance,
             discover_agent_instance,

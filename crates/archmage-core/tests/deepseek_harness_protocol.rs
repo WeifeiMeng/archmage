@@ -80,3 +80,25 @@ async fn sidecar_poisoning_is_sticky_after_bridge_failure() {
     assert_eq!(second, first);
     sidecar.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn sdk_authentication_failure_preserves_reason_without_leaking_credential() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = config(temp.path());
+    config
+        .environment
+        .insert("FAKE_DSH_MODE".into(), "auth-error".into());
+    config
+        .environment
+        .insert("DEEPSEEK_API_KEY".into(), "sk-fixture-secret".into());
+
+    let mut sidecar = DeepseekHarnessSidecar::start(config).await.unwrap();
+    let error = sidecar
+        .invoke("probe", b"test", &json!({"type":"object"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("invalid API key"));
+    assert!(!error.contains("sk-fixture-secret"));
+    sidecar.cancel().await.unwrap();
+}
